@@ -782,7 +782,14 @@ class _AskUserCard extends StatelessWidget {
 
 final RegExp _kMarkdownImageRe =
     RegExp(r'!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)');
-final RegExp _kArtifactPathRe = RegExp(r'''/api/artifacts/[^\s)\]"'`<>]+''');
+final RegExp _kArtifactPathRe = RegExp(r'''/api/artifacts/[^\s)\]"'`<>]*''');
+final RegExp _kValidArtifactImageRe = RegExp(
+  r'''^/api/artifacts/[^\s{}\[\]()<>`"'/]+\.(?:png|jpe?g|webp|gif)$''',
+  caseSensitive: false,
+);
+
+bool isValidArtifactImagePath(String path) =>
+    _kValidArtifactImageRe.hasMatch(path);
 
 String _cleanArtifactPath(String raw) {
   var cleaned = raw.trim();
@@ -865,6 +872,7 @@ List<String> extractStandaloneArtifactUrls(ChatMessage message) {
     for (final match in _kArtifactPathRe.allMatches(text)) {
       final path = _cleanArtifactPath(match.group(0)!);
       if (path.isEmpty ||
+          !isValidArtifactImagePath(path) ||
           alreadyInMarkdown.contains(path) ||
           !seen.add(path)) {
         continue;
@@ -975,6 +983,11 @@ class _InlineNetworkImage extends StatelessWidget {
           ),
         ),
       );
+    }
+
+    if (trimmed.startsWith('/api/artifacts/') &&
+        !isValidArtifactImagePath(trimmed)) {
+      return const SizedBox.shrink();
     }
 
     final resolvedUrl = resolveServerImageUrl(trimmed, serverConfig);

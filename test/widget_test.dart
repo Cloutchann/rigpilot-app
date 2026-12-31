@@ -697,6 +697,33 @@ void main() {
         '/api/artifacts/desktop_3.png',
       ],
     );
+
+    // Reject templates, trailing slash, whitespace, non-image extensions, and braces
+    expect(isValidArtifactImagePath('/api/artifacts/{fname}'), isFalse);
+    expect(isValidArtifactImagePath('/api/artifacts/{fname}.png'), isFalse);
+    expect(isValidArtifactImagePath('/api/artifacts/'), isFalse);
+    expect(isValidArtifactImagePath('/api/artifacts/desktop.png/'), isFalse);
+    expect(isValidArtifactImagePath('/api/artifacts/my file.png'), isFalse);
+    expect(isValidArtifactImagePath('/api/artifacts/report.txt'), isFalse);
+    expect(isValidArtifactImagePath('/api/artifacts/shot.png}'), isFalse);
+
+    // Accept real image extensions (case-insensitive)
+    expect(isValidArtifactImagePath('/api/artifacts/desktop.png'), isTrue);
+    expect(isValidArtifactImagePath('/api/artifacts/photo.jpg'), isTrue);
+    expect(isValidArtifactImagePath('/api/artifacts/photo.JPEG'), isTrue);
+    expect(isValidArtifactImagePath('/api/artifacts/banner.webp'), isTrue);
+    expect(isValidArtifactImagePath('/api/artifacts/anim.gif'), isTrue);
+    expect(isValidArtifactImagePath('/api/artifacts/UPPER.PNG'), isTrue);
+
+    const templateMsg = ChatMessage(
+      role: 'assistant',
+      content:
+          'Example template: /api/artifacts/{fname} and /api/artifacts/ and /api/artifacts/shot.png/ and /api/artifacts/my file.png and /api/artifacts/report.txt and /api/artifacts/valid.WEBP.',
+    );
+    expect(
+      extractStandaloneArtifactUrls(templateMsg),
+      const <String>['/api/artifacts/valid.WEBP'],
+    );
   });
 
   testWidgets('ChatScreen renders inline Markdown and artifact images with CF Access headers and fullscreen viewer', (tester) async {
