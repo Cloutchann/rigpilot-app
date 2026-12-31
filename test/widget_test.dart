@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,7 +13,125 @@ import 'package:rigpilot/data/services/rigpilot_api.dart';
 import 'package:rigpilot/data/services/settings_store.dart';
 import 'package:rigpilot/main.dart';
 import 'package:rigpilot/ui/features/chat/view_models/chat_view_model.dart';
+import 'package:rigpilot/ui/features/chat/views/chat_screen.dart';
 import 'package:rigpilot/ui/features/chat/views/composer_bar.dart';
+
+final List<int> _kTransparentPng = <int>[
+  0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+  0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+  0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+  0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+  0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+  0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+class _MockImageHttpHeaders implements HttpHeaders {
+  final Map<String, List<String>> _values = <String, List<String>>{};
+
+  @override
+  void add(String name, Object value, {bool preserveHeaderCase = false}) {
+    _values.putIfAbsent(name.toLowerCase(), () => <String>[]).add(value.toString());
+  }
+
+  @override
+  void set(String name, Object value, {bool preserveHeaderCase = false}) {
+    _values[name.toLowerCase()] = <String>[value.toString()];
+  }
+
+  @override
+  String? value(String name) {
+    final list = _values[name.toLowerCase()];
+    return list == null || list.isEmpty ? null : list.first;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+class _MockImageHttpResponse implements HttpClientResponse {
+  _MockImageHttpResponse(this._bytes);
+
+  final List<int> _bytes;
+
+  @override
+  int get statusCode => HttpStatus.ok;
+
+  @override
+  int get contentLength => _bytes.length;
+
+  @override
+  HttpClientResponseCompressionState get compressionState =>
+      HttpClientResponseCompressionState.notCompressed;
+
+  @override
+  StreamSubscription<List<int>> listen(
+    void Function(List<int> event)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) {
+    return Stream<List<int>>.value(_bytes).listen(
+      onData,
+      onError: onError,
+      onDone: onDone,
+      cancelOnError: cancelOnError,
+    );
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+class _MockImageHttpRequest implements HttpClientRequest {
+  _MockImageHttpRequest(this.uri, this.headers, this._bytes);
+
+  @override
+  final Uri uri;
+
+  @override
+  final HttpHeaders headers;
+
+  final List<int> _bytes;
+
+  @override
+  Future<HttpClientResponse> close() async => _MockImageHttpRequest._response(_bytes);
+
+  static HttpClientResponse _response(List<int> bytes) => _MockImageHttpResponse(bytes);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+class _MockImageHttpClient implements HttpClient {
+  _MockImageHttpClient(this.requests);
+
+  final List<_MockImageHttpRequest> requests;
+
+  @override
+  bool autoUncompress = true;
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) async {
+    final req = _MockImageHttpRequest(
+      url,
+      _MockImageHttpHeaders(),
+      _kTransparentPng,
+    );
+    requests.add(req);
+    return req;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+class _MockImageHttpOverrides extends HttpOverrides {
+  final List<_MockImageHttpRequest> requests = <_MockImageHttpRequest>[];
+
+  @override
+  HttpClient createHttpClient(SecurityContext? context) =>
+      _MockImageHttpClient(requests);
+}
 
 class _RecordedRequest {
   _RecordedRequest({
@@ -505,5 +624,177 @@ void main() {
     final runReq = client.requests.firstWhere((r) => r.uri.path == '/api/schedules/9/run');
     expect(inboxReq.headers['Authorization'], 'Bearer secret-token');
     expect(runReq.headers['Authorization'], 'Bearer secret-token');
+  });
+
+  test('Artifact image URL resolution, auth header scoping, and deduplication', () {
+    const cfConfig = ServerConfig(
+      baseUrl: 'https://chat.example.com/',
+      authMode: AuthMode.cloudflareServiceToken,
+      cfClientId: 'cf-id-1',
+      cfClientSecret: 'cf-sec-2',
+    );
+    const bearerConfig = ServerConfig(
+      baseUrl: 'https://chat.example.com',
+      authMode: AuthMode.bearerToken,
+      bearerToken: 'tok-xyz',
+    );
+
+    expect(
+      resolveServerImageUrl('/api/artifacts/desktop.png', cfConfig),
+      'https://chat.example.com/api/artifacts/desktop.png',
+    );
+    expect(
+      resolveServerImageUrl('api/artifacts/shot.png', cfConfig),
+      'https://chat.example.com/api/artifacts/shot.png',
+    );
+    expect(
+      resolveServerImageUrl('https://cdn.other.com/pic.png', cfConfig),
+      'https://cdn.other.com/pic.png',
+    );
+    expect(
+      resolveServerImageUrl('data:image/png;base64,abc', cfConfig),
+      'data:image/png;base64,abc',
+    );
+
+    final cfHeaders = resolveImageHeaders(
+      'https://chat.example.com/api/artifacts/desktop.png',
+      cfConfig,
+    );
+    expect(cfHeaders?['CF-Access-Client-Id'], 'cf-id-1');
+    expect(cfHeaders?['CF-Access-Client-Secret'], 'cf-sec-2');
+
+    final bearerHeaders = resolveImageHeaders(
+      'https://chat.example.com/api/artifacts/desktop.png',
+      bearerConfig,
+    );
+    expect(bearerHeaders?['Authorization'], 'Bearer tok-xyz');
+
+    expect(
+      resolveImageHeaders('https://cdn.other.com/pic.png', cfConfig),
+      isNull,
+    );
+
+    const msg = ChatMessage(
+      role: 'assistant',
+      content:
+          '![Desktop](/api/artifacts/desktop_1.png)\nAlso see /api/artifacts/desktop_1.png and /api/artifacts/desktop_2.png.',
+      toolCalls: <ToolCallItem>[
+        ToolCallItem(
+          name: 'capture_desktop',
+          result: 'Saved screenshot to /api/artifacts/desktop_3.png!',
+        ),
+        ToolCallItem(
+          name: 'capture_desktop',
+          result: 'Duplicate /api/artifacts/desktop_2.png',
+        ),
+      ],
+    );
+    expect(
+      extractStandaloneArtifactUrls(msg),
+      const <String>[
+        '/api/artifacts/desktop_2.png',
+        '/api/artifacts/desktop_3.png',
+      ],
+    );
+  });
+
+  testWidgets('ChatScreen renders inline Markdown and artifact images with CF Access headers and fullscreen viewer', (tester) async {
+    final prevOverrides = HttpOverrides.current;
+    final mockOverrides = _MockImageHttpOverrides();
+    HttpOverrides.global = mockOverrides;
+    addTearDown(() {
+      HttpOverrides.global = prevOverrides;
+    });
+
+    final client = _FakeHttpClient((req) async {
+      if (req.uri.path == '/api/threads') {
+        return _jsonResp(<Map<String, dynamic>>[
+          <String, dynamic>{'id': 1, 'title': 'Screenshots'},
+        ]);
+      }
+      if (req.uri.path == '/api/models') {
+        return _jsonResp(<String>['google/gemma-4-e4b']);
+      }
+      if (req.uri.path == '/api/mentions') {
+        return _jsonResp(<String, dynamic>{'is_owner': true});
+      }
+      if (req.uri.path == '/api/inbox') {
+        return _jsonResp(<String, dynamic>{'unread_count': 0, 'items': <Object>[]});
+      }
+      if (req.uri.path == '/api/schedules') {
+        return _jsonResp(<Object>[]);
+      }
+      if (req.uri.path == '/api/threads/1/messages') {
+        return _jsonResp(<Map<String, dynamic>>[
+          <String, dynamic>{
+            'id': 1,
+            'role': 'user',
+            'content': 'capture desktop',
+          },
+          <String, dynamic>{
+            'id': 2,
+            'role': 'assistant',
+            'content':
+                'Here is your screen:\n![Desktop](/api/artifacts/desktop_1.png)\nDuplicate ref: /api/artifacts/desktop_1.png\nSecond capture: /api/artifacts/desktop_2.png.',
+          },
+        ]);
+      }
+      return _jsonResp(<String, dynamic>{'ok': true});
+    });
+
+    final repo = ChatRepository(
+      api: RigPilotApi(client: client),
+      store: SettingsStore(),
+    );
+    final vm = ChatViewModel(repository: repo);
+    await vm.init();
+    await vm.updateServerConfig(
+      const ServerConfig(
+        baseUrl: 'https://chat.example.com',
+        authMode: AuthMode.cloudflareServiceToken,
+        cfClientId: 'cf-client-id',
+        cfClientSecret: 'cf-client-secret',
+      ),
+    );
+
+    await tester.pumpWidget(RigPilotApp(viewModel: vm));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    final images = tester.widgetList<Image>(find.byType(Image)).toList();
+    final netProviders = images
+        .map((img) => img.image)
+        .whereType<NetworkImage>()
+        .toList();
+
+    expect(
+      netProviders.map((p) => p.url).toList(),
+      const <String>[
+        'https://chat.example.com/api/artifacts/desktop_1.png',
+        'https://chat.example.com/api/artifacts/desktop_2.png',
+      ],
+    );
+    for (final provider in netProviders) {
+      expect(provider.headers?['CF-Access-Client-Id'], 'cf-client-id');
+      expect(provider.headers?['CF-Access-Client-Secret'], 'cf-client-secret');
+    }
+    expect(mockOverrides.requests.length, greaterThanOrEqualTo(2));
+    for (final req in mockOverrides.requests) {
+      expect(req.headers.value('CF-Access-Client-Id'), 'cf-client-id');
+      expect(req.headers.value('CF-Access-Client-Secret'), 'cf-client-secret');
+    }
+
+    // Tap first inline image to open fullscreen viewer
+    await tester.tap(find.byType(Image).first);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.byType(InteractiveViewer), findsOneWidget);
+    expect(find.byTooltip('Close image viewer'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Close image viewer'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byType(InteractiveViewer), findsNothing);
   });
 }

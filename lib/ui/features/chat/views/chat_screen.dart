@@ -255,6 +255,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                   idx == vm.messages.length - 1;
                               return _MessageBubble(
                                 message: msg,
+                                serverConfig: vm.config,
                                 isLastAssistant: isLastAssistant,
                                 sending: vm.sending,
                                 onQuickReply: (text) => vm.send(text),
@@ -594,9 +595,297 @@ class _AskUserCard extends StatelessWidget {
   }
 }
 
+final RegExp _kMarkdownImageRe =
+    RegExp(r'!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)');
+final RegExp _kArtifactPathRe = RegExp(r'''/api/artifacts/[^\s)\]"'`<>]+''');
+
+String _cleanArtifactPath(String raw) {
+  var cleaned = raw.trim();
+  while (cleaned.isNotEmpty &&
+      (cleaned.endsWith('.') ||
+          cleaned.endsWith(',') ||
+          cleaned.endsWith(';') ||
+          cleaned.endsWith(':') ||
+          cleaned.endsWith('!') ||
+          cleaned.endsWith('?'))) {
+    cleaned = cleaned.substring(0, cleaned.length - 1);
+  }
+  return cleaned;
+}
+
+String resolveServerImageUrl(String rawUrl, ServerConfig config) {
+  final trimmed = rawUrl.trim();
+  if (trimmed.isEmpty || trimmed.startsWith('data:')) return trimmed;
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    return trimmed;
+  }
+  final base = config.normalizedBaseUrl;
+  if (base.isEmpty) return trimmed;
+  return trimmed.startsWith('/') ? '$base$trimmed' : '$base/$trimmed';
+}
+
+int _effectivePort(Uri uri) {
+  if (uri.hasPort) return uri.port;
+  return uri.scheme.toLowerCase() == 'https' ? 443 : 80;
+}
+
+Map<String, String>? resolveImageHeaders(
+  String resolvedUrl,
+  ServerConfig config,
+) {
+  if (!config.isConfigured) return null;
+  final target = Uri.tryParse(resolvedUrl);
+  final base = Uri.tryParse(config.normalizedBaseUrl);
+  if (target == null || base == null) return null;
+  final tScheme = target.scheme.toLowerCase();
+  final bScheme = base.scheme.toLowerCase();
+  if ((tScheme != 'http' && tScheme != 'https') || tScheme != bScheme) {
+    return null;
+  }
+  if (target.host.toLowerCase() != base.host.toLowerCase() ||
+      _effectivePort(target) != _effectivePort(base)) {
+    return null;
+  }
+  final headers = config.authHeaders();
+  return headers.isEmpty ? null : headers;
+}
+
+Uint8List? _decodeDataUrl(String dataUrl) {
+  final idx = dataUrl.indexOf('base64,');
+  if (idx == -1) return null;
+  try {
+    return base64Decode(dataUrl.substring(idx + 7));
+  } catch (_) {
+    return null;
+  }
+}
+
+List<String> extractStandaloneArtifactUrls(ChatMessage message) {
+  final alreadyInMarkdown = <String>{};
+  for (final match in _kMarkdownImageRe.allMatches(message.content)) {
+    final dest = (match.group(1) ?? '').trim();
+    if (dest.isEmpty) continue;
+    alreadyInMarkdown.add(dest);
+    final artMatch = _kArtifactPathRe.firstMatch(dest);
+    if (artMatch != null) {
+      alreadyInMarkdown.add(_cleanArtifactPath(artMatch.group(0)!));
+    }
+  }
+
+  final found = <String>[];
+  final seen = <String>{};
+
+  void scanText(String text) {
+    if (!text.contains('/api/artifacts/')) return;
+    for (final match in _kArtifactPathRe.allMatches(text)) {
+      final path = _cleanArtifactPath(match.group(0)!);
+      if (path.isEmpty ||
+          alreadyInMarkdown.contains(path) ||
+          !seen.add(path)) {
+        continue;
+      }
+      found.add(path);
+    }
+  }
+
+  scanText(message.content);
+  if (message.role == 'assistant') {
+    for (final tc in message.toolCalls) {
+      scanText(tc.result);
+    }
+  }
+  return found;
+}
+
+void _showFullscreenImage(
+  BuildContext context, {
+  required Widget image,
+  String? caption,
+}) {
+  showDialog<void>(
+    context: context,
+    barrierColor: Colors.black.withValues(alpha: 0.94),
+    useSafeArea: false,
+    builder: (ctx) => Dialog.fullscreen(
+      backgroundColor: Colors.black,
+      child: Stack(
+        children: <Widget>[
+          Positioned.fill(
+            child: InteractiveViewer(
+              minScale: 0.8,
+              maxScale: 5.0,
+              child: Center(child: image),
+            ),
+          ),
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: SafeArea(
+              child: Container(
+                color: Colors.black.withValues(alpha: 0.55),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                child: Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        child: Text(
+                          caption ?? '',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            color: Colors.white70,
+                          ),
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Close image viewer',
+                      icon: const Icon(Icons.close, color: Colors.white),
+                      onPressed: () => Navigator.of(ctx).pop(),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+class _InlineNetworkImage extends StatelessWidget {
+  const _InlineNetworkImage({
+    required this.rawUrl,
+    required this.serverConfig,
+    this.alt,
+    this.maxHeight = 260,
+  });
+
+  final String rawUrl;
+  final ServerConfig serverConfig;
+  final String? alt;
+  final double maxHeight;
+
+  @override
+  Widget build(BuildContext context) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.startsWith('data:')) {
+      final bytes = _decodeDataUrl(trimmed);
+      if (bytes == null) return const SizedBox.shrink();
+      return GestureDetector(
+        onTap: () => _showFullscreenImage(
+          context,
+          image: Image.memory(bytes, fit: BoxFit.contain),
+          caption: alt,
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(14),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxHeight),
+            child: Image.memory(bytes, fit: BoxFit.contain),
+          ),
+        ),
+      );
+    }
+
+    final resolvedUrl = resolveServerImageUrl(trimmed, serverConfig);
+    final headers = resolveImageHeaders(resolvedUrl, serverConfig);
+    final label = (alt != null && alt!.trim().isNotEmpty) ? alt!.trim() : trimmed;
+    final caption = (alt != null && alt!.trim().isNotEmpty)
+        ? alt!.trim()
+        : (Uri.tryParse(resolvedUrl)?.pathSegments.isNotEmpty == true
+            ? Uri.parse(resolvedUrl).pathSegments.last
+            : resolvedUrl);
+
+    return GestureDetector(
+      onTap: () => _showFullscreenImage(
+        context,
+        image: Image.network(
+          resolvedUrl,
+          headers: headers,
+          fit: BoxFit.contain,
+          errorBuilder: (_, _, _) => const Center(
+            child: Icon(
+              Icons.broken_image_outlined,
+              size: 42,
+              color: Colors.white54,
+            ),
+          ),
+        ),
+        caption: caption,
+      ),
+      child: Container(
+        decoration: BoxDecoration(
+          color: Colors.black.withValues(alpha: 0.32),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: RigPilotColors.border),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: maxHeight),
+          child: Image.network(
+            resolvedUrl,
+            headers: headers,
+            fit: BoxFit.contain,
+            loadingBuilder: (context, child, progress) {
+              if (progress == null) return child;
+              return const SizedBox(
+                width: 180,
+                height: 120,
+                child: Center(
+                  child: SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Color(0xFF22D3EE),
+                    ),
+                  ),
+                ),
+              );
+            },
+            errorBuilder: (context, error, stackTrace) {
+              return Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    const Icon(
+                      Icons.broken_image_outlined,
+                      size: 18,
+                      color: RigPilotColors.textMuted,
+                    ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        label,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: RigPilotColors.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _MessageBubble extends StatelessWidget {
   const _MessageBubble({
     required this.message,
+    required this.serverConfig,
     required this.isLastAssistant,
     required this.sending,
     required this.onQuickReply,
@@ -605,21 +894,12 @@ class _MessageBubble extends StatelessWidget {
   });
 
   final ChatMessage message;
+  final ServerConfig serverConfig;
   final bool isLastAssistant;
   final bool sending;
   final ValueChanged<String> onQuickReply;
   final VoidCallback onApprove;
   final VoidCallback onReject;
-
-  Uint8List? _decodeDataUrl(String dataUrl) {
-    final idx = dataUrl.indexOf('base64,');
-    if (idx == -1) return null;
-    try {
-      return base64Decode(dataUrl.substring(idx + 7));
-    } catch (_) {
-      return null;
-    }
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -633,6 +913,8 @@ class _MessageBubble extends StatelessWidget {
     final showFooter = !isUser &&
         !message.streaming &&
         (message.content.isNotEmpty || showTelemetry);
+    final standaloneArtifacts =
+        isUser ? const <String>[] : extractStandaloneArtifactUrls(message);
 
     return Align(
       alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
@@ -752,10 +1034,27 @@ class _MessageBubble extends StatelessWidget {
                 runSpacing: 8,
                 children: <Widget>[
                   for (final imgUrl in message.images)
-                    if (_decodeDataUrl(imgUrl) case final Uint8List bytes)
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(14),
-                        child: Image.memory(bytes, height: 180, fit: BoxFit.cover),
+                    if (imgUrl.trim().startsWith('data:')) ...<Widget>[
+                      if (_decodeDataUrl(imgUrl) case final Uint8List bytes)
+                        GestureDetector(
+                          onTap: () => _showFullscreenImage(
+                            context,
+                            image: Image.memory(bytes, fit: BoxFit.contain),
+                          ),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(14),
+                            child: Image.memory(
+                              bytes,
+                              height: 180,
+                              fit: BoxFit.cover,
+                            ),
+                          ),
+                        ),
+                    ] else
+                      _InlineNetworkImage(
+                        rawUrl: imgUrl,
+                        serverConfig: serverConfig,
+                        maxHeight: 180,
                       ),
                 ],
               ),
@@ -800,6 +1099,17 @@ class _MessageBubble extends StatelessWidget {
                   : MarkdownBody(
                       data: message.content,
                       selectable: true,
+                      imageBuilder: (Uri uri, String? title, String? alt) =>
+                          Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 6),
+                        child: _InlineNetworkImage(
+                          rawUrl: uri.toString(),
+                          serverConfig: serverConfig,
+                          alt: (alt != null && alt.trim().isNotEmpty)
+                              ? alt
+                              : title,
+                        ),
+                      ),
                       styleSheet: MarkdownStyleSheet(
                         p: const TextStyle(fontSize: 15, height: 1.5, color: RigPilotColors.textPrimary),
                         code: const TextStyle(
@@ -814,6 +1124,17 @@ class _MessageBubble extends StatelessWidget {
                         ),
                       ),
                     ),
+
+            if (standaloneArtifacts.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 10),
+              for (var i = 0; i < standaloneArtifacts.length; i++) ...<Widget>[
+                if (i > 0) const SizedBox(height: 8),
+                _InlineNetworkImage(
+                  rawUrl: standaloneArtifacts[i],
+                  serverConfig: serverConfig,
+                ),
+              ],
+            ],
 
             if (message.pendingApproval) ...<Widget>[
               const SizedBox(height: 12),
