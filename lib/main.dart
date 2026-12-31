@@ -13,7 +13,10 @@ void main() {
     api: RigPilotApi(),
     store: SettingsStore(),
   );
-  final viewModel = ChatViewModel(repository: repository)..init();
+  final viewModel = ChatViewModel(
+    repository: repository,
+    autoCheckUpdates: true,
+  )..init();
   runApp(RigPilotApp(viewModel: viewModel));
 }
 

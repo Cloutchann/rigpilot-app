@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 
 import '../../../../data/models/chat_models.dart';
+import '../../../../data/services/app_update_service.dart';
 import '../../../core/theme.dart';
 import '../../proactive/views/proactive_drawer.dart';
 import '../../settings/views/server_setup_sheet.dart';
@@ -186,6 +187,38 @@ class _ChatScreenState extends State<ChatScreen> {
                   ),
                   const Divider(height: 1, color: RigPilotColors.border),
                   ListTile(
+                    leading: const Icon(Icons.system_update_outlined),
+                    title: const Text('App Updates'),
+                    subtitle: Text(
+                      _updateSubtitle(vm),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: vm.availableUpdate != null
+                            ? const Color(0xFF67E8F9)
+                            : RigPilotColors.textMuted,
+                      ),
+                    ),
+                    trailing: vm.updatePhase == UpdatePhase.checking ||
+                            vm.updatePhase == UpdatePhase.downloading
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : null,
+                    onTap: () {
+                      Navigator.of(context).pop();
+                      if (vm.availableUpdate != null) {
+                        vm.downloadAndInstallUpdate();
+                      } else {
+                        vm.checkForUpdates(silent: false);
+                      }
+                    },
+                  ),
+                  const Divider(height: 1, color: RigPilotColors.border),
+                  ListTile(
                     leading: const Icon(Icons.settings_outlined),
                     title: const Text('Server Connection'),
                     subtitle: Text(
@@ -205,6 +238,15 @@ class _ChatScreenState extends State<ChatScreen> {
           ),
           body: Column(
             children: <Widget>[
+              if (vm.hasAvailableUpdate)
+                _UpdateBanner(
+                  release: vm.availableUpdate!,
+                  phase: vm.updatePhase,
+                  progress: vm.updateDownloadProgress,
+                  message: vm.updateMessage,
+                  onAction: vm.downloadAndInstallUpdate,
+                  onDismiss: vm.dismissUpdateBanner,
+                ),
               if (vm.error != null)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
@@ -271,6 +313,149 @@ class _ChatScreenState extends State<ChatScreen> {
           ),
         );
       },
+    );
+  }
+}
+
+String _updateSubtitle(ChatViewModel vm) {
+  switch (vm.updatePhase) {
+    case UpdatePhase.checking:
+      return 'Checking for updates…';
+    case UpdatePhase.downloading:
+      final p = vm.updateDownloadProgress;
+      if (p != null) {
+        return 'Downloading ${(p * 100).round()}%…';
+      }
+      return 'Downloading update…';
+    case UpdatePhase.upToDate:
+      return 'Up to date (${vm.installedVersion.displayLabel})';
+    case UpdatePhase.available:
+    case UpdatePhase.readyToInstall:
+    case UpdatePhase.permissionNeeded:
+      final rel = vm.availableUpdate;
+      if (rel != null) return 'Update available: ${rel.displayLabel}';
+      return vm.installedVersion.displayLabel;
+    case UpdatePhase.error:
+      return vm.updateMessage ?? 'Update check failed';
+    case UpdatePhase.idle:
+      return vm.installedVersion.displayLabel;
+  }
+}
+
+class _UpdateBanner extends StatelessWidget {
+  const _UpdateBanner({
+    required this.release,
+    required this.phase,
+    required this.progress,
+    required this.message,
+    required this.onAction,
+    required this.onDismiss,
+  });
+
+  final AppReleaseInfo release;
+  final UpdatePhase phase;
+  final double? progress;
+  final String? message;
+  final VoidCallback onAction;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final isDownloading = phase == UpdatePhase.downloading;
+    final buttonLabel = switch (phase) {
+      UpdatePhase.readyToInstall || UpdatePhase.permissionNeeded => 'Install',
+      UpdatePhase.error => 'Retry',
+      _ => 'Update',
+    };
+    final pct = progress != null ? ' ${(progress! * 100).round()}%' : '';
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
+      child: Material(
+        color: const Color(0xFF0E7490).withValues(alpha: 0.22),
+        borderRadius: BorderRadius.circular(14),
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: const Color(0xFF06B6D4).withValues(alpha: 0.38),
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Row(
+                children: <Widget>[
+                  const Icon(
+                    Icons.system_update_outlined,
+                    size: 18,
+                    color: Color(0xFF67E8F9),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          isDownloading
+                              ? 'Downloading ${release.displayLabel}$pct'
+                              : 'Update available: ${release.displayLabel}',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: Color(0xFFCFFAFE),
+                          ),
+                        ),
+                        if (message != null && message!.trim().isNotEmpty)
+                          Text(
+                            message!,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: RigPilotColors.textSecondary,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  if (!isDownloading)
+                    FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: const Color(0xFF0891B2),
+                        foregroundColor: Colors.white,
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                      ),
+                      onPressed: onAction,
+                      child: Text(buttonLabel, style: const TextStyle(fontSize: 12)),
+                    ),
+                  IconButton(
+                    tooltip: 'Dismiss update banner',
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.close, size: 16),
+                    onPressed: onDismiss,
+                  ),
+                ],
+              ),
+              if (isDownloading) ...<Widget>[
+                const SizedBox(height: 8),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(999),
+                  child: LinearProgressIndicator(
+                    value: progress,
+                    minHeight: 4,
+                    backgroundColor: Colors.white12,
+                    color: const Color(0xFF22D3EE),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

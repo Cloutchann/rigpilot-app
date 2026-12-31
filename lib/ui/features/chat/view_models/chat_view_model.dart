@@ -1,12 +1,22 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 
 import '../../../../data/models/chat_models.dart';
 import '../../../../data/repositories/chat_repository.dart';
+import '../../../../data/services/app_update_service.dart';
 
 class ChatViewModel extends ChangeNotifier {
-  ChatViewModel({required this.repository});
+  ChatViewModel({
+    required this.repository,
+    AppUpdateService? updateService,
+    this.autoCheckUpdates = false,
+  }) : _updateService = updateService ?? AppUpdateService();
 
   final ChatRepository repository;
+  final AppUpdateService _updateService;
+  final bool autoCheckUpdates;
 
   static const int maxImages = 4;
 
@@ -70,6 +80,31 @@ class ChatViewModel extends ChangeNotifier {
   String? _error;
   String? get error => _error;
 
+  AppVersionInfo _installedVersion =
+      const AppVersionInfo(versionName: '1.0.0', buildNumber: 1);
+  AppVersionInfo get installedVersion => _installedVersion;
+
+  AppReleaseInfo? _availableUpdate;
+  AppReleaseInfo? get availableUpdate => _availableUpdate;
+
+  UpdatePhase _updatePhase = UpdatePhase.idle;
+  UpdatePhase get updatePhase => _updatePhase;
+
+  double? _updateDownloadProgress;
+  double? get updateDownloadProgress => _updateDownloadProgress;
+
+  String? _updateMessage;
+  String? get updateMessage => _updateMessage;
+
+  bool _updateBannerDismissed = false;
+  bool get updateBannerDismissed => _updateBannerDismissed;
+
+  String? _downloadedApkPath;
+  int? _downloadedApkBuild;
+
+  bool get hasAvailableUpdate =>
+      _availableUpdate != null && !_updateBannerDismissed;
+
   String get activeThreadTitle {
     for (final t in _threads) {
       if (t.id == _activeThreadId) return t.title;
@@ -82,12 +117,124 @@ class ChatViewModel extends ChangeNotifier {
     _selectedModel = await repository.loadSelectedModel();
     _structuredMode = await repository.loadStructuredMode();
     _activeThreadId = await repository.loadActiveThreadId();
+    if (autoCheckUpdates) {
+      try {
+        _installedVersion = await _updateService.getInstalledVersion();
+      } catch (_) {
+        // Keep default version label if native query is unavailable.
+      }
+    }
     _initialized = true;
     notifyListeners();
+
+    if (autoCheckUpdates) {
+      unawaited(checkForUpdates(silent: true));
+    }
 
     if (_config.isConfigured) {
       await refreshAll();
     }
+  }
+
+  Future<void> checkForUpdates({bool silent = false}) async {
+    if (_updatePhase == UpdatePhase.checking ||
+        _updatePhase == UpdatePhase.downloading) {
+      return;
+    }
+    if (!silent) {
+      _updatePhase = UpdatePhase.checking;
+      _updateMessage = null;
+      notifyListeners();
+    }
+    try {
+      _installedVersion = await _updateService.getInstalledVersion();
+      final latest = await _updateService.fetchLatestRelease();
+      if (latest.buildNumber > _installedVersion.buildNumber) {
+        if (_downloadedApkBuild != latest.buildNumber) {
+          _downloadedApkPath = null;
+          _downloadedApkBuild = null;
+        }
+        _availableUpdate = latest;
+        _updatePhase = UpdatePhase.available;
+        _updateBannerDismissed = false;
+        _updateMessage = latest.notes.isNotEmpty
+            ? latest.notes
+            : (latest.commit.isNotEmpty ? 'Commit ${latest.commit}' : null);
+      } else {
+        _availableUpdate = null;
+        _downloadedApkPath = null;
+        _downloadedApkBuild = null;
+        _updatePhase = silent ? UpdatePhase.idle : UpdatePhase.upToDate;
+        _updateMessage =
+            silent ? null : 'You are on the latest build (${_installedVersion.displayLabel}).';
+      }
+    } catch (e) {
+      if (silent) {
+        _updatePhase = UpdatePhase.idle;
+      } else {
+        _updatePhase = UpdatePhase.error;
+        _updateMessage = e.toString().replaceFirst('Exception: ', '');
+      }
+    } finally {
+      notifyListeners();
+    }
+  }
+
+  Future<void> downloadAndInstallUpdate() async {
+    final target = _availableUpdate;
+    if (target == null || _updatePhase == UpdatePhase.downloading) return;
+
+    try {
+      String? apkPath =
+          (_downloadedApkBuild == target.buildNumber) ? _downloadedApkPath : null;
+      if (apkPath == null || !File(apkPath).existsSync()) {
+        _updatePhase = UpdatePhase.downloading;
+        _updateDownloadProgress = null;
+        _updateMessage = 'Downloading ${target.displayLabel}…';
+        notifyListeners();
+
+        final updatesDir =
+            _installedVersion.updatesDir ?? Directory.systemTemp.path;
+        apkPath = await _updateService.downloadApk(
+          target.apkUrl,
+          updatesDir: updatesDir,
+          onProgress: (p) {
+            _updateDownloadProgress = p;
+            notifyListeners();
+          },
+        );
+        _downloadedApkPath = apkPath;
+        _downloadedApkBuild = target.buildNumber;
+      }
+
+      _updatePhase = UpdatePhase.readyToInstall;
+      _updateDownloadProgress = 1.0;
+      notifyListeners();
+
+      final status = await _updateService.installApk(apkPath);
+      switch (status) {
+        case InstallApkStatus.launched:
+          _updatePhase = UpdatePhase.readyToInstall;
+          _updateMessage = 'Confirm the update in Android installer.';
+        case InstallApkStatus.permissionRequired:
+          _updatePhase = UpdatePhase.permissionNeeded;
+          _updateMessage =
+              'Allow "Install unknown apps" for Local Agent, then tap Install.';
+        case InstallApkStatus.unsupported:
+          _updatePhase = UpdatePhase.readyToInstall;
+          _updateMessage = 'Update downloaded to $apkPath.';
+      }
+    } catch (e) {
+      _updatePhase = UpdatePhase.error;
+      _updateMessage = e.toString().replaceFirst('Exception: ', '');
+    } finally {
+      notifyListeners();
+    }
+  }
+
+  void dismissUpdateBanner() {
+    _updateBannerDismissed = true;
+    notifyListeners();
   }
 
   Future<void> updateServerConfig(ServerConfig nextConfig) async {

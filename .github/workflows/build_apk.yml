@@ -33,26 +33,87 @@ jobs:
       - name: Run tests
         run: flutter test
 
-      - name: Build release APK
-        run: flutter build apk --release
+      - name: Configure persistent Android release signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            KEYSTORE_PATH="$RUNNER_TEMP/release-keystore.jks"
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_PATH"
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "Release signing configured with persistent keystore."
+          else
+            echo "::warning::ANDROID_KEYSTORE_* secrets not configured; falling back to ephemeral debug signing (in-place upgrades will require one reinstall once a persistent keystore is added)."
+          fi
 
-      - name: Prepare named APK
-        run: cp build/app/outputs/flutter-apk/app-release.apk LocalAgent-android.apk
+      - name: Resolve version metadata
+        id: meta
+        run: |
+          RAW_VERSION="$(grep -E '^version:' pubspec.yaml | head -n1 | awk '{print $2}' | tr -d '\r')"
+          VERSION_NAME="${RAW_VERSION%%+*}"
+          if [ -z "$VERSION_NAME" ]; then
+            VERSION_NAME="1.0.0"
+          fi
+          BUILD_NUMBER="${{ github.run_number }}"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "build_number=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "Building Local Agent v$VERSION_NAME (build #$BUILD_NUMBER)"
+
+      - name: Build release APK
+        run: flutter build apk --release --build-name="${{ steps.meta.outputs.version_name }}" --build-number="${{ steps.meta.outputs.build_number }}"
+
+      - name: Prepare named APK and version.json
+        env:
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          cp build/app/outputs/flutter-apk/app-release.apk LocalAgent-android.apk
+          COMMIT_SHORT="$(printf '%s' "$COMMIT_SHA" | cut -c1-7)"
+          COMMIT_MSG="$(git log -1 --pretty=%s)"
+          export COMMIT_SHORT COMMIT_MSG
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+
+          repo = os.environ["REPOSITORY"]
+          payload = {
+              "version_name": os.environ["VERSION_NAME"],
+              "build_number": int(os.environ["BUILD_NUMBER"]),
+              "commit": os.environ["COMMIT_SHORT"],
+              "notes": os.environ["COMMIT_MSG"],
+              "apk_url": f"https://github.com/{repo}/releases/download/latest/LocalAgent-android.apk",
+              "published_at": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+          }
+          with open("version.json", "w", encoding="utf-8") as f:
+              json.dump(payload, f, indent=2)
+          print(json.dumps(payload, indent=2))
+          PY
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: LocalAgent-Android-APK
-          path: LocalAgent-android.apk
+          path: |
+            LocalAgent-android.apk
+            version.json
 
       - name: Publish latest APK release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if gh release view latest >/dev/null 2>&1; then
-            gh release upload latest LocalAgent-android.apk --clobber
+            gh release upload latest LocalAgent-android.apk version.json --clobber
           else
-            gh release create latest LocalAgent-android.apk \
+            gh release create latest LocalAgent-android.apk version.json \
               --title "Local Agent Android APK (Latest)" \
               --notes "Latest automated Android release APK built from \`main\`. Download \`LocalAgent-android.apk\` on your Android phone and install it."
           fi

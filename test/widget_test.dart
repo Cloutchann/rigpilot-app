@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:rigpilot/data/models/chat_models.dart';
 import 'package:rigpilot/data/repositories/chat_repository.dart';
+import 'package:rigpilot/data/services/app_update_service.dart';
 import 'package:rigpilot/data/services/rigpilot_api.dart';
 import 'package:rigpilot/data/services/settings_store.dart';
 import 'package:rigpilot/main.dart';
@@ -796,5 +797,170 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.byType(InteractiveViewer), findsNothing);
+  });
+
+  test('AppUpdateService parses version.json and streams APK download with progress', () async {
+    final tmpDir = Directory.systemTemp.createTempSync('rigpilot_update_test_');
+    addTearDown(() {
+      if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
+    });
+
+    final chunk1 = utf8.encode('APK-PART-1-');
+    final chunk2 = utf8.encode('APK-PART-2');
+    final totalBytes = chunk1.length + chunk2.length;
+
+    final client = _FakeHttpClient((req) async {
+      if (req.uri.path.endsWith('/version.json')) {
+        return _jsonResp(<String, dynamic>{
+          'version_name': '1.2.0',
+          'build_number': 7,
+          'commit': 'abc1234',
+          'notes': 'feat: inline screenshots',
+          'apk_url': 'https://example.com/LocalAgent-android.apk',
+        });
+      }
+      if (req.uri.path.endsWith('/LocalAgent-android.apk')) {
+        final ctrl = StreamController<List<int>>();
+        scheduleMicrotask(() {
+          ctrl.add(chunk1);
+          ctrl.add(chunk2);
+          ctrl.close();
+        });
+        return http.StreamedResponse(
+          ctrl.stream,
+          200,
+          contentLength: totalBytes,
+        );
+      }
+      return _jsonResp(<String, dynamic>{'error': 'not found'}, status: 404);
+    });
+
+    final service = AppUpdateService(
+      client: client,
+      manifestUrl: 'https://example.com/version.json',
+      isAndroidOverride: true,
+    );
+
+    final release = await service.fetchLatestRelease();
+    expect(release.versionName, '1.2.0');
+    expect(release.buildNumber, 7);
+    expect(release.displayLabel, 'v1.2.0 (#7)');
+    expect(release.notes, 'feat: inline screenshots');
+
+    final progressValues = <double?>[];
+    final savedPath = await service.downloadApk(
+      release.apkUrl,
+      updatesDir: tmpDir.path,
+      onProgress: progressValues.add,
+    );
+    expect(File(savedPath).existsSync(), isTrue);
+    expect(File(savedPath).readAsStringSync(), 'APK-PART-1-APK-PART-2');
+    expect(progressValues.whereType<double>().any((v) => v > 0 && v < 1), isTrue);
+    expect(progressValues.last, 1.0);
+  });
+
+  testWidgets('ChatScreen shows update banner, handles permission flow, reuses downloaded APK, and displays App Updates drawer item', (tester) async {
+    final tmpDir = Directory.systemTemp.createTempSync('rigpilot_update_ui_');
+    addTearDown(() {
+      if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
+    });
+
+    var downloadCount = 0;
+    var installCalls = 0;
+    String? installedPath;
+
+    final httpClient = _FakeHttpClient((req) async {
+      if (req.uri.path.endsWith('/version.json')) {
+        return _jsonResp(<String, dynamic>{
+          'version_name': '1.0.0',
+          'build_number': 7,
+          'commit': 'def5678',
+          'notes': 'feat: in-app updater',
+          'apk_url': 'https://example.com/LocalAgent-android.apk',
+        });
+      }
+      if (req.uri.path.endsWith('/LocalAgent-android.apk')) {
+        downloadCount += 1;
+        final bytes = utf8.encode('FAKE-APK-BINARY');
+        return http.StreamedResponse(
+          Stream<List<int>>.value(bytes),
+          200,
+          contentLength: bytes.length,
+        );
+      }
+      return _jsonResp(<String, dynamic>{'error': 'unexpected'}, status: 404);
+    });
+
+    final updateService = AppUpdateService(
+      client: httpClient,
+      manifestUrl: 'https://example.com/version.json',
+      isAndroidOverride: true,
+      getAppInfoOverride: () async => AppVersionInfo(
+        versionName: '1.0.0',
+        buildNumber: 1,
+        updatesDir: tmpDir.path,
+      ),
+      downloadApkOverride: (apkUrl, updatesDir, onProgress) async {
+        downloadCount += 1;
+        onProgress?.call(0.5);
+        final file =
+            File('$updatesDir${Platform.pathSeparator}LocalAgent-android.apk');
+        file.writeAsStringSync('FAKE-APK-BINARY');
+        onProgress?.call(1.0);
+        return file.path;
+      },
+      installApkOverride: (apkPath) async {
+        installedPath = apkPath;
+        installCalls += 1;
+        return installCalls == 1
+            ? InstallApkStatus.permissionRequired
+            : InstallApkStatus.launched;
+      },
+    );
+
+    final repo = ChatRepository(api: RigPilotApi(), store: SettingsStore());
+    final vm = ChatViewModel(
+      repository: repo,
+      updateService: updateService,
+      autoCheckUpdates: true,
+    );
+    await vm.init();
+
+    await tester.pumpWidget(RigPilotApp(viewModel: vm));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Update available: v1.0.0 (#7)'), findsOneWidget);
+    expect(find.text('feat: in-app updater'), findsOneWidget);
+    expect(find.text('Update'), findsOneWidget);
+
+    // First tap downloads APK and gets permissionRequired
+    await tester.tap(find.text('Update'));
+    await tester.pumpAndSettle();
+
+    expect(downloadCount, 1);
+    expect(installCalls, 1);
+    expect(installedPath, isNotNull);
+    expect(installedPath!.endsWith('LocalAgent-android.apk'), isTrue);
+    expect(
+      find.text('Allow "Install unknown apps" for Local Agent, then tap Install.'),
+      findsOneWidget,
+    );
+    expect(find.text('Install'), findsOneWidget);
+
+    // Second tap reuses cached APK without re-downloading
+    await tester.tap(find.text('Install'));
+    await tester.pumpAndSettle();
+
+    expect(downloadCount, 1);
+    expect(installCalls, 2);
+    expect(find.text('Confirm the update in Android installer.'), findsOneWidget);
+
+    // Open left drawer and check App Updates tile
+    final scaffoldState = tester.state<ScaffoldState>(find.byType(Scaffold));
+    scaffoldState.openDrawer();
+    await tester.pumpAndSettle();
+
+    expect(find.text('App Updates'), findsOneWidget);
+    expect(find.text('Update available: v1.0.0 (#7)'), findsWidgets);
   });
 }
