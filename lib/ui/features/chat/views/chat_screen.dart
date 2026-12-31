@@ -101,7 +101,7 @@ class _ChatScreenState extends State<ChatScreen> {
                         const SizedBox(width: 10),
                         const Expanded(
                           child: Text(
-                            'RigPilot',
+                            'Local Agent',
                             style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
                           ),
                         ),
@@ -258,12 +258,12 @@ class _UnconfiguredEmptyState extends StatelessWidget {
             ),
             const SizedBox(height: 18),
             const Text(
-              'Welcome to RigPilot',
+              'Welcome to Local Agent',
               style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700),
             ),
             const SizedBox(height: 8),
             const Text(
-              'Your home GPU & PC agent, in your pocket.\nConnect your RigPilot Server to get started.',
+              'Your home GPU & PC agent, in your pocket.\nConnect your Local Agent server to get started.',
               textAlign: TextAlign.center,
               style: TextStyle(color: RigPilotColors.textSecondary, height: 1.45),
             ),
@@ -277,7 +277,7 @@ class _UnconfiguredEmptyState extends StatelessWidget {
               ),
               onPressed: onConnect,
               icon: const Icon(Icons.link),
-              label: const Text('Connect RigPilot Server'),
+              label: const Text('Connect Local Agent'),
             ),
           ],
         ),
@@ -399,7 +399,7 @@ class _MessageBubble extends StatelessWidget {
                     ),
                     const SizedBox(width: 8),
                     const Text(
-                      'RigPilot',
+                      'Local Agent',
                       style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: RigPilotColors.textSecondary),
                     ),
                   ],

@@ -568,7 +568,7 @@ class _ComposerBarState extends State<ComposerBar> {
                 textInputAction: TextInputAction.newline,
                 style: const TextStyle(fontSize: 15, height: 1.45, color: RigPilotColors.textPrimary),
                 decoration: const InputDecoration(
-                  hintText: 'Steer or ask RigPilot…',
+                  hintText: 'Steer or ask Local Agent…',
                   hintStyle: TextStyle(color: RigPilotColors.textMuted),
                   border: InputBorder.none,
                   isDense: true,

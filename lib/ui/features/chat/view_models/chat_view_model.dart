@@ -59,7 +59,7 @@ class ChatViewModel extends ChangeNotifier {
     for (final t in _threads) {
       if (t.id == _activeThreadId) return t.title;
     }
-    return 'RigPilot';
+    return 'Local Agent';
   }
 
   Future<void> init() async {
@@ -229,7 +229,7 @@ class ChatViewModel extends ChangeNotifier {
 
   Future<void> attachFileBytes(String filename, Uint8List bytes) async {
     if (!_config.isConfigured) {
-      _error = 'Connect a RigPilot server in Settings before attaching files.';
+      _error = 'Connect a Local Agent server in Settings before attaching files.';
       notifyListeners();
       return;
     }
@@ -284,7 +284,7 @@ class ChatViewModel extends ChangeNotifier {
   Future<bool> send(String rawText) async {
     if (_sending) return false;
     if (!_config.isConfigured) {
-      _error = 'Tap the settings icon to connect your RigPilot server first.';
+      _error = 'Tap the settings icon to connect your Local Agent server first.';
       notifyListeners();
       return false;
     }

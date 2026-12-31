@@ -40,7 +40,7 @@ void main() {
     expect(formatModelLabel('qwen/qwen3.5-9b'), 'Qwen3.5 9b');
   });
 
-  testWidgets('RigPilot renders welcome state, native Gboard image paste field, and + menu', (tester) async {
+  testWidgets('Local Agent renders welcome state, native Gboard image paste field, and + menu', (tester) async {
     final repo = ChatRepository(api: RigPilotApi(), store: SettingsStore());
     final vm = ChatViewModel(repository: repo);
     await vm.init();
@@ -48,8 +48,8 @@ void main() {
     await tester.pumpWidget(RigPilotApp(viewModel: vm));
     await tester.pumpAndSettle();
 
-    expect(find.text('Welcome to RigPilot'), findsOneWidget);
-    expect(find.text('Connect RigPilot Server'), findsOneWidget);
+    expect(find.text('Welcome to Local Agent'), findsOneWidget);
+    expect(find.text('Connect Local Agent'), findsOneWidget);
 
     // Verify native TextField has ContentInsertionConfiguration for Gboard clipboard images
     final tf = tester.widget<TextField>(find.byType(TextField));

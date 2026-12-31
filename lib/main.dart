@@ -25,7 +25,7 @@ class RigPilotApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'RigPilot',
+      title: 'Local Agent',
       debugShowCheckedModeBanner: false,
       theme: buildRigPilotTheme(),
       home: ChatScreen(viewModel: viewModel),

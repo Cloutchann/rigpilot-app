@@ -1,6 +1,6 @@
-# RigPilot Mobile App (Flutter)
+# Local Agent Mobile App (Flutter)
 
-Native Android & iOS companion app for **[RigPilot Server](https://github.com/Cloutchann/local-api-server)** — your home GPU & PC agent, in your pocket.
+Native Android & iOS companion app for **[Local Agent](https://github.com/Cloutchann/local-api-server)** — your home GPU & PC agent, in your pocket.
 
 ## Highlights
 - **True Native Gboard Clipboard Image Paste** — Uses Flutter's `ContentInsertionConfiguration` (`InputConnection.commitContent`) so tapping screenshots inside Gboard's Clipboard tray pastes straight into the composer (no Chrome limitation!).

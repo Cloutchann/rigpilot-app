@@ -68,7 +68,7 @@ class _ServerSetupSheetState extends State<ServerSetupSheet> {
       if (!mounted) return;
       setState(() {
         _statusOk = true;
-        _statusMsg = 'Connected to RigPilot Server!';
+        _statusMsg = 'Connected to Local Agent!';
       });
     } catch (e) {
       if (!mounted) return;
@@ -109,12 +109,12 @@ class _ServerSetupSheetState extends State<ServerSetupSheet> {
               ),
             ),
             const Text(
-              'Connect RigPilot Server',
+              'Connect Local Agent',
               style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
             ),
             const SizedBox(height: 6),
             const Text(
-              'Point to your home RigPilot server URL (Cloudflare Tunnel HTTPS or local LAN/Tailscale IP).',
+              'Point to your home Local Agent server URL (Cloudflare Tunnel HTTPS or local LAN/Tailscale IP).',
               style: TextStyle(fontSize: 13, color: RigPilotColors.textSecondary),
             ),
             const SizedBox(height: 16),
