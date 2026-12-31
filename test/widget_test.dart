@@ -1,6 +1,9 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:rigpilot/data/models/chat_models.dart';
@@ -10,6 +13,66 @@ import 'package:rigpilot/data/services/settings_store.dart';
 import 'package:rigpilot/main.dart';
 import 'package:rigpilot/ui/features/chat/view_models/chat_view_model.dart';
 import 'package:rigpilot/ui/features/chat/views/composer_bar.dart';
+
+class _RecordedRequest {
+  _RecordedRequest({
+    required this.method,
+    required this.uri,
+    required this.headers,
+    required this.body,
+  });
+
+  final String method;
+  final Uri uri;
+  final Map<String, String> headers;
+  final String body;
+}
+
+class _FakeHttpClient extends http.BaseClient {
+  _FakeHttpClient(this._handler);
+
+  final Future<http.StreamedResponse> Function(_RecordedRequest req) _handler;
+  final List<_RecordedRequest> requests = <_RecordedRequest>[];
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    final bodyBytes = await request.finalize().toBytes();
+    final recorded = _RecordedRequest(
+      method: request.method,
+      uri: request.url,
+      headers: Map<String, String>.from(request.headers),
+      body: utf8.decode(bodyBytes),
+    );
+    requests.add(recorded);
+    return _handler(recorded);
+  }
+}
+
+http.StreamedResponse _jsonResp(Object data, {int status = 200}) {
+  final bytes = utf8.encode(jsonEncode(data));
+  return http.StreamedResponse(
+    Stream<List<int>>.value(bytes),
+    status,
+    headers: const <String, String>{'content-type': 'application/json'},
+  );
+}
+
+http.StreamedResponse _sseResp(List<String> frames, {int status = 200}) {
+  final controller = StreamController<List<int>>();
+  scheduleMicrotask(() {
+    for (final frame in frames) {
+      controller.add(utf8.encode(frame));
+    }
+    controller.close();
+  });
+  return http.StreamedResponse(
+    controller.stream,
+    status,
+    headers: const <String, String>{
+      'content-type': 'text/event-stream; charset=utf-8',
+    },
+  );
+}
 
 void main() {
   setUp(() {
@@ -38,6 +101,197 @@ void main() {
   test('formatModelLabel formats LM Studio IDs cleanly', () {
     expect(formatModelLabel('google/gemma-4-e4b'), 'Gemma 4 E4b');
     expect(formatModelLabel('qwen/qwen3.5-9b'), 'Qwen3.5 9b');
+  });
+
+  test('Model parsing covers plan, telemetry, ask_user, inbox, and schedules', () {
+    final plan = ExecutionPlan.fromJson(<String, dynamic>{
+      'title': 'Deploy Checklist',
+      'steps': <Map<String, dynamic>>[
+        <String, dynamic>{'title': 'Analyze code', 'status': 'done'},
+        <String, dynamic>{'title': 'Run tests', 'status': 'in_progress'},
+        <String, dynamic>{'title': 'Ship APK', 'status': 'pending'},
+      ],
+    });
+    expect(plan.title, 'Deploy Checklist');
+    expect(plan.doneCount, 1);
+    expect(plan.steps.length, 3);
+
+    final telemetry = MessageTelemetry.fromJson(<String, dynamic>{
+      'tokens_per_sec': 42.5,
+      'context_fill_pct': 24,
+      'duration_ms': 1800,
+      'prompt_tokens': 512,
+      'completion_tokens': 96,
+      'rounds_used': 2,
+    });
+    expect(telemetry.hasDisplayData, isTrue);
+    expect(telemetry.formatBadge(), '42.5 tok/s · 24% ctx · 1.8s');
+    expect(
+      telemetry.tooltipText(),
+      'Prompt: 512 tok · Completion: 96 tok · Rounds: 2',
+    );
+
+    final askTc = ToolCallItem.fromJson(<String, dynamic>{
+      'id': 'tc-ask-1',
+      'name': 'ask_user',
+      'status': 'awaiting_user_input',
+      'needs_user_input': true,
+      'result': <String, dynamic>{
+        'question': 'Which environment?',
+        'options': <String>['Staging', 'Production'],
+      },
+    });
+    expect(askTc.needsUserInput, isTrue);
+    expect(askTc.question, 'Which environment?');
+    expect(askTc.options, const <String>['Staging', 'Production']);
+
+    final inbox = InboxResponse.fromJson(<String, dynamic>{
+      'unread_count': 1,
+      'items': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'id': 7,
+          'source': 'pc_health',
+          'title': 'PC Healthy',
+          'body': 'CPU 12%',
+          'severity': 'success',
+          'read': 0,
+          'created_at': '2026-12-31 16:00:00',
+        },
+      ],
+    });
+    expect(inbox.unreadCount, 1);
+    expect(inbox.items.single.read, isFalse);
+    expect(inbox.items.single.severity, 'success');
+
+    final task = ScheduledTask.fromJson(<String, dynamic>{
+      'id': 3,
+      'name': 'Morning Briefing',
+      'kind': 'morning_briefing',
+      'interval_minutes': 1440,
+      'enabled': 1,
+      'one_shot': 0,
+      'next_run_at': 1800000000.0,
+    });
+    expect(task.enabled, isTrue);
+    expect(task.oneShot, isFalse);
+    expect(task.intervalMinutes, 1440);
+  });
+
+  test('RigPilotApi sends CF Access headers on proactive endpoints and parses SSE stream', () async {
+    final client = _FakeHttpClient((req) async {
+      if (req.uri.path == '/api/inbox') {
+        return _jsonResp(<String, dynamic>{
+          'unread_count': 1,
+          'items': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'id': 1,
+              'title': 'Backup OK',
+              'body': 'Snapshot completed',
+              'source': 'scheduler',
+              'severity': 'success',
+              'read': false,
+              'created_at': '2026-12-31 16:00:00',
+            },
+          ],
+        });
+      }
+      if (req.uri.path == '/api/schedules') {
+        return _jsonResp(<Map<String, dynamic>>[
+          <String, dynamic>{
+            'id': 10,
+            'name': 'PC Health',
+            'kind': 'pc_health',
+            'interval_minutes': 30,
+            'enabled': true,
+          },
+        ]);
+      }
+      if (req.uri.path == '/api/schedules/10/run') {
+        return _jsonResp(<String, dynamic>{
+          'ok': true,
+          'task_id': 10,
+          'name': 'PC Health',
+          'suppressed': false,
+        });
+      }
+      if (req.uri.path == '/api/chat') {
+        return _sseResp(<String>[
+          'data: ${jsonEncode(<String, dynamic>{
+                'type': 'plan_updated',
+                'plan': <String, dynamic>{
+                  'title': 'Fix Bug',
+                  'steps': <Map<String, dynamic>>[
+                    <String, dynamic>{'title': 'Inspect', 'status': 'done'},
+                    <String, dynamic>{'title': 'Patch', 'status': 'in_progress'},
+                  ],
+                },
+              })}\n\n',
+          'data: ${jsonEncode(<String, dynamic>{
+                'type': 'content',
+                'delta': 'Hello ',
+              })}\n\n',
+          'data: ${jsonEncode(<String, dynamic>{
+                'type': 'user_input_required',
+                'tool_call': <String, dynamic>{
+                  'id': 'ask-1',
+                  'name': 'ask_user',
+                  'status': 'awaiting_user_input',
+                  'needs_user_input': true,
+                  'result': <String, dynamic>{
+                    'question': 'Proceed?',
+                    'options': <String>['Yes', 'No'],
+                  },
+                },
+              })}\n\n',
+          'data: ${jsonEncode(<String, dynamic>{
+                'type': 'done',
+                'reply': 'Hello world',
+                'telemetry': <String, dynamic>{
+                  'tokens_per_sec': 50,
+                  'context_fill_pct': 18,
+                  'duration_ms': 900,
+                },
+              })}\n\n',
+        ]);
+      }
+      return _jsonResp(<String, dynamic>{'error': 'unexpected ${req.uri.path}'}, status: 404);
+    });
+
+    final api = RigPilotApi(client: client);
+    const cfConfig = ServerConfig(
+      baseUrl: 'https://chat.example.com',
+      authMode: AuthMode.cloudflareServiceToken,
+      cfClientId: 'cf-id',
+      cfClientSecret: 'cf-secret',
+    );
+
+    final inbox = await api.fetchInbox(cfConfig);
+    expect(inbox.unreadCount, 1);
+    final schedules = await api.fetchSchedules(cfConfig);
+    expect(schedules.single.id, 10);
+    final runRes = await api.runScheduleNow(cfConfig, 10);
+    expect(runRes.ok, isTrue);
+
+    final seenTypes = <String>[];
+    final reply = await api.streamMessage(
+      cfConfig,
+      threadId: '1',
+      message: 'hi',
+      onEvent: (evt) => seenTypes.add(evt.type),
+    );
+
+    expect(seenTypes, const <String>['plan_updated', 'content', 'user_input_required', 'done']);
+    expect(reply.reply, 'Hello world');
+    expect(reply.plan?.doneCount, 1);
+    expect(reply.awaitingUserInput, isTrue);
+    expect(reply.toolCalls.single.options, const <String>['Yes', 'No']);
+    expect(reply.telemetry?.formatBadge(), '50 tok/s · 18% ctx · 900ms');
+
+    expect(client.requests.length, 4);
+    for (final req in client.requests) {
+      expect(req.headers['CF-Access-Client-Id'], 'cf-id');
+      expect(req.headers['CF-Access-Client-Secret'], 'cf-secret');
+    }
   });
 
   testWidgets('Local Agent renders welcome state, native Gboard image paste field, and + menu', (tester) async {
@@ -77,5 +331,179 @@ void main() {
     for (final label in const <String>['Photos', 'Camera', 'Files', 'Browser', 'Mentions', 'Actions']) {
       expect(find.text(label), findsOneWidget);
     }
+  });
+
+  testWidgets('ChatScreen renders ProactiveDrawer with Run Now, PlanChecklist, ask_user pills, and telemetry badge', (tester) async {
+    var runNowCalls = 0;
+    final sentMessages = <String>[];
+    var unread = 1;
+
+    final client = _FakeHttpClient((req) async {
+      if (req.uri.path == '/api/threads' && req.method == 'GET') {
+        return _jsonResp(<Map<String, dynamic>>[
+          <String, dynamic>{'id': 1, 'title': 'Server Parity'},
+        ]);
+      }
+      if (req.uri.path == '/api/models') {
+        return _jsonResp(<String>['google/gemma-4-e4b']);
+      }
+      if (req.uri.path == '/api/mentions') {
+        return _jsonResp(<String, dynamic>{'is_owner': true});
+      }
+      if (req.uri.path == '/api/inbox') {
+        return _jsonResp(<String, dynamic>{
+          'unread_count': unread,
+          'items': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'id': 42,
+              'source': 'morning_briefing',
+              'title': 'Daily Summary',
+              'body': 'All systems nominal.',
+              'severity': 'info',
+              'read': unread == 0,
+              'created_at': '2026-12-31 16:00:00',
+            },
+          ],
+        });
+      }
+      if (req.uri.path == '/api/schedules') {
+        return _jsonResp(<Map<String, dynamic>>[
+          <String, dynamic>{
+            'id': 9,
+            'name': 'Health Watch',
+            'kind': 'pc_health',
+            'interval_minutes': 60,
+            'enabled': true,
+            'prompt': 'alert_only',
+            'next_run_at': DateTime.now().millisecondsSinceEpoch / 1000 + 1800,
+          },
+        ]);
+      }
+      if (req.uri.path == '/api/schedules/9/run' && req.method == 'POST') {
+        runNowCalls += 1;
+        unread = 2;
+        return _jsonResp(<String, dynamic>{
+          'ok': true,
+          'task_id': 9,
+          'name': 'Health Watch',
+          'suppressed': false,
+        });
+      }
+      if (req.uri.path == '/api/threads/1/messages') {
+        return _jsonResp(<Map<String, dynamic>>[
+          <String, dynamic>{
+            'id': 100,
+            'role': 'user',
+            'content': 'Check deployment',
+          },
+          <String, dynamic>{
+            'id': 101,
+            'role': 'assistant',
+            'content': 'Here is the current plan.',
+            'plan': <String, dynamic>{
+              'title': 'Release Steps',
+              'steps': <Map<String, dynamic>>[
+                <String, dynamic>{'title': 'Lint code', 'status': 'done'},
+                <String, dynamic>{'title': 'Run widget tests', 'status': 'in_progress'},
+                <String, dynamic>{'title': 'Publish release', 'status': 'pending'},
+              ],
+            },
+            'tool_calls': <Map<String, dynamic>>[
+              <String, dynamic>{
+                'id': 'ask-99',
+                'name': 'ask_user',
+                'status': 'awaiting_user_input',
+                'needs_user_input': true,
+                'result': <String, dynamic>{
+                  'question': 'Should I build a release APK now?',
+                  'options': <String>['Build APK', 'Skip for now'],
+                },
+              },
+            ],
+            'telemetry': <String, dynamic>{
+              'tokens_per_sec': 38.4,
+              'context_fill_pct': 27,
+              'duration_ms': 1400,
+              'prompt_tokens': 400,
+              'completion_tokens': 54,
+              'rounds_used': 1,
+            },
+          },
+        ]);
+      }
+      if (req.uri.path == '/api/chat' && req.method == 'POST') {
+        final decoded = jsonDecode(req.body) as Map<String, dynamic>;
+        sentMessages.add((decoded['message'] ?? '').toString());
+        return _sseResp(<String>[
+          'data: ${jsonEncode(<String, dynamic>{
+                'type': 'done',
+                'reply': 'Confirmed: ${decoded['message']}',
+              })}\n\n',
+        ]);
+      }
+      return _jsonResp(<String, dynamic>{'ok': true});
+    });
+
+    final repo = ChatRepository(
+      api: RigPilotApi(client: client),
+      store: SettingsStore(),
+    );
+    final vm = ChatViewModel(repository: repo);
+    await vm.init();
+    await vm.updateServerConfig(
+      const ServerConfig(
+        baseUrl: 'https://chat.example.com',
+        authMode: AuthMode.bearerToken,
+        bearerToken: 'secret-token',
+      ),
+    );
+
+    await tester.pumpWidget(RigPilotApp(viewModel: vm));
+    await tester.pumpAndSettle();
+
+    // Verify PlanChecklist
+    expect(find.text('Release Steps'), findsOneWidget);
+    expect(find.text('1/3 done'), findsOneWidget);
+    expect(find.text('Lint code'), findsOneWidget);
+    expect(find.text('Run widget tests'), findsOneWidget);
+
+    // Verify telemetry badge
+    expect(find.text('38.4 tok/s · 27% ctx · 1.4s'), findsOneWidget);
+
+    // Verify ask_user card & quick-reply pills
+    expect(find.text('CLARIFICATION NEEDED'), findsOneWidget);
+    expect(find.text('Should I build a release APK now?'), findsOneWidget);
+    expect(find.text('Build APK'), findsOneWidget);
+    expect(find.text('Skip for now'), findsOneWidget);
+
+    // Tap quick-reply pill and verify it sends option text
+    await tester.tap(find.text('Build APK'));
+    await tester.pumpAndSettle();
+    expect(sentMessages, contains('Build APK'));
+
+    // Verify unread badge on bell icon and open ProactiveDrawer
+    expect(find.text('1'), findsOneWidget);
+    await tester.tap(find.byTooltip('Proactive Feed & Schedules'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Proactive Feed'), findsOneWidget);
+    expect(find.text('Daily Summary'), findsOneWidget);
+    expect(find.text('All systems nominal.'), findsOneWidget);
+
+    // Switch to Schedules tab and trigger Run Now
+    await tester.tap(find.text('Schedules (1)'));
+    await tester.pumpAndSettle();
+    expect(find.text('Health Watch'), findsOneWidget);
+    await tester.tap(find.text('Run Now'));
+    await tester.pumpAndSettle();
+
+    expect(runNowCalls, 1);
+    expect(vm.unreadInboxCount, 2);
+
+    // Ensure auth header was sent on proactive routes too
+    final inboxReq = client.requests.firstWhere((r) => r.uri.path == '/api/inbox');
+    final runReq = client.requests.firstWhere((r) => r.uri.path == '/api/schedules/9/run');
+    expect(inboxReq.headers['Authorization'], 'Bearer secret-token');
+    expect(runReq.headers['Authorization'], 'Bearer secret-token');
   });
 }

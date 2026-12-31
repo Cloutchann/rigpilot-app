@@ -22,6 +22,21 @@ class ChatViewModel extends ChangeNotifier {
   List<ChatMessage> _messages = const <ChatMessage>[];
   List<ChatMessage> get messages => _messages;
 
+  List<InboxItem> _inboxItems = const <InboxItem>[];
+  List<InboxItem> get inboxItems => _inboxItems;
+
+  int _unreadInboxCount = 0;
+  int get unreadInboxCount => _unreadInboxCount;
+
+  List<ScheduledTask> _schedules = const <ScheduledTask>[];
+  List<ScheduledTask> get schedules => _schedules;
+
+  bool _loadingProactive = false;
+  bool get loadingProactive => _loadingProactive;
+
+  final Set<int> _runningScheduleIds = <int>{};
+  bool isScheduleRunning(int id) => _runningScheduleIds.contains(id);
+
   List<String> _models = const <String>['google/gemma-4-e4b'];
   List<String> get models => _models;
 
@@ -99,10 +114,16 @@ class ChatViewModel extends ChangeNotifier {
         repository.fetchThreads(_config),
         repository.fetchModels(_config),
         repository.fetchMentions(_config).catchError((_) => const MentionsBundle()),
+        repository.fetchInbox(_config).catchError((_) => const InboxResponse()),
+        repository.fetchSchedules(_config).catchError((_) => const <ScheduledTask>[]),
       ]);
       _threads = results[0] as List<ChatThread>;
       final fetchedModels = results[1] as List<String>;
       _mentions = results[2] as MentionsBundle;
+      final inboxResp = results[3] as InboxResponse;
+      _inboxItems = inboxResp.items;
+      _unreadInboxCount = inboxResp.unreadCount;
+      _schedules = results[4] as List<ScheduledTask>;
 
       if (fetchedModels.isNotEmpty) {
         _models = fetchedModels;
@@ -281,6 +302,310 @@ class ChatViewModel extends ChangeNotifier {
     }
   }
 
+  Future<void> refreshProactive({bool surfaceErrors = false}) async {
+    if (!_config.isConfigured) return;
+    _loadingProactive = true;
+    notifyListeners();
+    try {
+      final results = await Future.wait<dynamic>(<Future<dynamic>>[
+        repository.fetchInbox(_config),
+        repository.fetchSchedules(_config),
+      ]);
+      final inboxResp = results[0] as InboxResponse;
+      _inboxItems = inboxResp.items;
+      _unreadInboxCount = inboxResp.unreadCount;
+      _schedules = results[1] as List<ScheduledTask>;
+    } catch (e) {
+      if (surfaceErrors) _error = e.toString();
+    } finally {
+      _loadingProactive = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> markInboxItemRead(int id) async {
+    if (!_config.isConfigured) return;
+    try {
+      await repository.markInboxRead(_config, id);
+      final inboxResp = await repository.fetchInbox(_config);
+      _inboxItems = inboxResp.items;
+      _unreadInboxCount = inboxResp.unreadCount;
+    } catch (e) {
+      _error = e.toString();
+    } finally {
+      notifyListeners();
+    }
+  }
+
+  Future<void> markAllInboxItemsRead() async {
+    if (!_config.isConfigured) return;
+    try {
+      await repository.markAllInboxRead(_config);
+      final inboxResp = await repository.fetchInbox(_config);
+      _inboxItems = inboxResp.items;
+      _unreadInboxCount = inboxResp.unreadCount;
+    } catch (e) {
+      _error = e.toString();
+    } finally {
+      notifyListeners();
+    }
+  }
+
+  Future<void> deleteInboxItem(int id) async {
+    if (!_config.isConfigured) return;
+    try {
+      await repository.deleteInboxItem(_config, id);
+      final inboxResp = await repository.fetchInbox(_config);
+      _inboxItems = inboxResp.items;
+      _unreadInboxCount = inboxResp.unreadCount;
+    } catch (e) {
+      _error = e.toString();
+    } finally {
+      notifyListeners();
+    }
+  }
+
+  Future<bool> discussInboxItem(InboxItem item) async {
+    if (!item.read && _config.isConfigured) {
+      repository.markInboxRead(_config, item.id).then((_) async {
+        final inboxResp = await repository.fetchInbox(_config);
+        _inboxItems = inboxResp.items;
+        _unreadInboxCount = inboxResp.unreadCount;
+        notifyListeners();
+      }).catchError((_) {});
+    }
+    final snippet =
+        item.body.length > 800 ? item.body.substring(0, 800) : item.body;
+    final prompt =
+        'Regarding this proactive update ("${item.title}"):\n\n$snippet\n\nLet\'s discuss what to do next.';
+    return send(prompt);
+  }
+
+  Future<bool> createSchedule({
+    required String name,
+    required String kind,
+    required int intervalMinutes,
+    required bool oneShot,
+    required String prompt,
+  }) async {
+    if (!_config.isConfigured) return false;
+    final safeInterval = intervalMinutes < 1 ? 1 : intervalMinutes;
+    try {
+      await repository.createSchedule(
+        _config,
+        name: name,
+        kind: kind,
+        intervalMinutes: safeInterval,
+        delayMinutes: oneShot ? safeInterval : null,
+        oneShot: oneShot,
+        prompt: prompt,
+      );
+      _schedules = await repository.fetchSchedules(_config);
+      return true;
+    } catch (e) {
+      _error = e.toString();
+      return false;
+    } finally {
+      notifyListeners();
+    }
+  }
+
+  Future<void> toggleSchedule(int id, bool enabled) async {
+    if (!_config.isConfigured) return;
+    try {
+      await repository.updateSchedule(_config, id, enabled: enabled);
+      _schedules = await repository.fetchSchedules(_config);
+    } catch (e) {
+      _error = e.toString();
+    } finally {
+      notifyListeners();
+    }
+  }
+
+  Future<void> deleteSchedule(int id) async {
+    if (!_config.isConfigured) return;
+    try {
+      await repository.deleteSchedule(_config, id);
+      _schedules = await repository.fetchSchedules(_config);
+    } catch (e) {
+      _error = e.toString();
+    } finally {
+      notifyListeners();
+    }
+  }
+
+  Future<ScheduleRunResult?> runScheduleNow(int id) async {
+    if (!_config.isConfigured || _runningScheduleIds.contains(id)) return null;
+    _runningScheduleIds.add(id);
+    notifyListeners();
+    try {
+      final result = await repository.runScheduleNow(_config, id);
+      return result;
+    } catch (e) {
+      _error = e.toString();
+      return null;
+    } finally {
+      _runningScheduleIds.remove(id);
+      try {
+        final results = await Future.wait<dynamic>(<Future<dynamic>>[
+          repository.fetchInbox(_config),
+          repository.fetchSchedules(_config),
+        ]);
+        final inboxResp = results[0] as InboxResponse;
+        _inboxItems = inboxResp.items;
+        _unreadInboxCount = inboxResp.unreadCount;
+        _schedules = results[1] as List<ScheduledTask>;
+      } catch (_) {
+        // Keep previous proactive snapshot if refresh fails
+      }
+      notifyListeners();
+    }
+  }
+
+  List<ToolCallItem> _upsertToolCall(List<ToolCallItem> list, ToolCallItem tc) {
+    if (tc.id.isEmpty) {
+      return <ToolCallItem>[...list, tc];
+    }
+    final idx = list.indexWhere((item) => item.id == tc.id);
+    if (idx >= 0) {
+      final next = List<ToolCallItem>.from(list);
+      next[idx] = tc;
+      return next;
+    }
+    return <ToolCallItem>[...list, tc];
+  }
+
+  void _applyStreamEvent(String streamMsgId, ChatStreamEvent evt) {
+    final idx = _messages.indexWhere((m) => m.id == streamMsgId);
+    if (idx == -1) return;
+    final current = _messages[idx];
+    ChatMessage next = current;
+
+    switch (evt.type) {
+      case 'snapshot':
+        next = current.copyWith(
+          streaming: true,
+          content: evt.content ?? current.content,
+          thinking: evt.thinking ?? current.thinking,
+          toolCalls: evt.toolCalls ?? current.toolCalls,
+          pendingApproval: evt.pendingApproval ?? current.pendingApproval,
+          awaitingUserInput: evt.awaitingUserInput ?? current.awaitingUserInput,
+          plan: evt.plan ?? current.plan,
+          statusText: evt.text ?? '',
+        );
+      case 'plan_updated':
+        if (evt.plan != null) {
+          next = current.copyWith(plan: evt.plan);
+        }
+      case 'thinking':
+        if (evt.delta != null) {
+          next = current.copyWith(thinking: '${current.thinking}${evt.delta!}');
+        }
+      case 'content':
+        if (evt.delta != null) {
+          next = current.copyWith(
+            content: '${current.content}${evt.delta!}',
+            statusText: '',
+          );
+        }
+      case 'status':
+        next = current.copyWith(
+          statusText: evt.text ?? '',
+          toolCalls: evt.toolCall != null
+              ? _upsertToolCall(current.toolCalls, evt.toolCall!)
+              : current.toolCalls,
+        );
+      case 'tool_result':
+        next = current.copyWith(
+          statusText: '',
+          toolCalls: evt.toolCall != null
+              ? _upsertToolCall(current.toolCalls, evt.toolCall!)
+              : current.toolCalls,
+        );
+      case 'user_input_required':
+        final tools = evt.toolCalls ??
+            (evt.toolCall != null
+                ? _upsertToolCall(current.toolCalls, evt.toolCall!)
+                : current.toolCalls);
+        next = current.copyWith(
+          statusText: '',
+          awaitingUserInput: true,
+          toolCalls: tools,
+        );
+      case 'approval_required':
+        final tools = evt.toolCalls ??
+            (evt.toolCall != null
+                ? _upsertToolCall(current.toolCalls, evt.toolCall!)
+                : current.toolCalls);
+        next = current.copyWith(
+          statusText: '',
+          pendingApproval: true,
+          toolCalls: tools,
+        );
+      case 'error':
+        if (evt.error != null && evt.error!.isNotEmpty) {
+          next = current.copyWith(
+            statusText: '',
+            content: '${current.content}\nError: ${evt.error}',
+          );
+        }
+      case 'cancelled':
+        final cleanedTools = current.toolCalls
+            .map((tc) => tc.status == 'running'
+                ? ToolCallItem(
+                    id: tc.id,
+                    name: tc.name,
+                    status: 'cancelled',
+                    args: tc.args,
+                    result: tc.result,
+                    pendingApproval: tc.pendingApproval,
+                    needsUserInput: tc.needsUserInput,
+                    question: tc.question,
+                    options: tc.options,
+                    reason: tc.reason,
+                    command: tc.command,
+                  )
+                : tc)
+            .toList();
+        next = current.copyWith(
+          streaming: false,
+          statusText: '',
+          content: (evt.reply != null && evt.reply!.isNotEmpty)
+              ? evt.reply!
+              : (current.content.isNotEmpty
+                  ? current.content
+                  : 'Generation stopped by user.'),
+          thinking: (evt.thinking != null && evt.thinking!.isNotEmpty)
+              ? evt.thinking!
+              : current.thinking,
+          toolCalls: evt.toolCalls ?? cleanedTools,
+        );
+      case 'done':
+        next = current.copyWith(
+          streaming: false,
+          statusText: '',
+          content: (evt.reply != null && evt.reply!.isNotEmpty)
+              ? evt.reply!
+              : current.content,
+          thinking: (evt.thinking != null && evt.thinking!.isNotEmpty)
+              ? evt.thinking!
+              : current.thinking,
+          toolCalls: evt.toolCalls ?? current.toolCalls,
+          pendingApproval: evt.pendingApproval ?? current.pendingApproval,
+          awaitingUserInput: evt.awaitingUserInput ?? current.awaitingUserInput,
+          plan: evt.plan ?? current.plan,
+          telemetry: evt.telemetry ?? current.telemetry,
+        );
+      default:
+        return;
+    }
+
+    final updated = List<ChatMessage>.from(_messages);
+    updated[idx] = next;
+    _messages = updated;
+    notifyListeners();
+  }
+
   Future<bool> send(String rawText) async {
     if (_sending) return false;
     if (!_config.isConfigured) {
@@ -311,6 +636,8 @@ class ChatViewModel extends ChangeNotifier {
         ? prompt
         : (savedFile != null ? '[Attached file: ${savedFile.name}]' : '');
 
+    final streamMsgId = 'stream-${DateTime.now().microsecondsSinceEpoch}';
+
     _sending = true;
     _error = null;
     _attachedImages.clear();
@@ -329,10 +656,16 @@ class ChatViewModel extends ChangeNotifier {
       _messages = <ChatMessage>[
         ..._messages,
         ChatMessage(role: 'user', content: displayText, images: imageUrls),
+        ChatMessage(
+          id: streamMsgId,
+          role: 'assistant',
+          content: '',
+          streaming: true,
+        ),
       ];
       notifyListeners();
 
-      final reply = await repository.sendMessage(
+      final reply = await repository.streamMessage(
         _config,
         threadId: targetThread,
         message: prompt,
@@ -341,27 +674,86 @@ class ChatViewModel extends ChangeNotifier {
         structuredMode: _structuredMode,
         fileText: savedFile?.text,
         fileName: savedFile?.name,
+        onEvent: (evt) => _applyStreamEvent(streamMsgId, evt),
       );
 
-      _messages = <ChatMessage>[
-        ..._messages,
-        ChatMessage(
-          role: 'assistant',
-          content: reply.reply,
-          toolCalls: reply.toolCalls,
-          thinking: reply.thinking,
-          pendingApproval: reply.pendingApproval,
-        ),
-      ];
+      final idx = _messages.indexWhere((m) => m.id == streamMsgId);
+      if (idx != -1) {
+        final current = _messages[idx];
+        final updated = List<ChatMessage>.from(_messages);
+        updated[idx] = current.copyWith(
+          streaming: false,
+          statusText: '',
+          content: reply.reply.isNotEmpty ? reply.reply : current.content,
+          toolCalls:
+              reply.toolCalls.isNotEmpty ? reply.toolCalls : current.toolCalls,
+          thinking:
+              reply.thinking.isNotEmpty ? reply.thinking : current.thinking,
+          pendingApproval: reply.pendingApproval || current.pendingApproval,
+          awaitingUserInput:
+              reply.awaitingUserInput || current.awaitingUserInput,
+          plan: reply.plan ?? current.plan,
+          telemetry: reply.telemetry ?? current.telemetry,
+        );
+        _messages = updated;
+      } else {
+        _messages = <ChatMessage>[
+          ..._messages,
+          ChatMessage(
+            role: 'assistant',
+            content: reply.reply,
+            toolCalls: reply.toolCalls,
+            thinking: reply.thinking,
+            pendingApproval: reply.pendingApproval,
+            awaitingUserInput: reply.awaitingUserInput,
+            plan: reply.plan,
+            telemetry: reply.telemetry,
+          ),
+        ];
+      }
       notifyListeners();
 
       // Sync canonical server messages + updated thread titles
       final synced = await repository.fetchMessages(_config, targetThread);
-      if (synced.isNotEmpty) _messages = synced;
+      if (synced.isNotEmpty) {
+        final lastIdx = synced.lastIndexWhere((m) => m.role == 'assistant');
+        if (lastIdx != -1) {
+          final last = synced[lastIdx];
+          if ((last.telemetry == null && reply.telemetry != null) ||
+              (last.plan == null && reply.plan != null)) {
+            final merged = List<ChatMessage>.from(synced);
+            merged[lastIdx] = last.copyWith(
+              telemetry: last.telemetry ?? reply.telemetry,
+              plan: last.plan ?? reply.plan,
+            );
+            _messages = merged;
+          } else {
+            _messages = synced;
+          }
+        } else {
+          _messages = synced;
+        }
+      }
       _threads = await repository.fetchThreads(_config);
       return true;
     } catch (e) {
-      // Restore attachments so user does not lose their work on error
+      // Drop empty streaming placeholder on error and restore attachments
+      final idx = _messages.indexWhere((m) => m.id == streamMsgId);
+      if (idx != -1) {
+        final placeholder = _messages[idx];
+        if (placeholder.content.isEmpty &&
+            placeholder.plan == null &&
+            placeholder.toolCalls.isEmpty) {
+          _messages = <ChatMessage>[
+            ..._messages.sublist(0, idx),
+            ..._messages.sublist(idx + 1),
+          ];
+        } else {
+          final updated = List<ChatMessage>.from(_messages);
+          updated[idx] = placeholder.copyWith(streaming: false, statusText: '');
+          _messages = updated;
+        }
+      }
       _attachedImages.addAll(savedImgs);
       _attachedFile = savedFile;
       _attachedUrl = savedUrl;

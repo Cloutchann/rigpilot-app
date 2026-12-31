@@ -5,6 +5,7 @@ import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 
 import '../../../../data/models/chat_models.dart';
 import '../../../core/theme.dart';
+import '../../proactive/views/proactive_drawer.dart';
 import '../../settings/views/server_setup_sheet.dart';
 import '../view_models/chat_view_model.dart';
 import 'composer_bar.dart';
@@ -19,7 +20,9 @@ class ChatScreen extends StatefulWidget {
 }
 
 class _ChatScreenState extends State<ChatScreen> {
+  final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   final ScrollController _scrollCtrl = ScrollController();
+  String _lastScrollSignature = '';
 
   @override
   void initState() {
@@ -29,6 +32,12 @@ class _ChatScreenState extends State<ChatScreen> {
 
   void _onVmUpdate() {
     if (!mounted) return;
+    final vm = widget.viewModel;
+    final last = vm.messages.isNotEmpty ? vm.messages.last : null;
+    final sig =
+        '${vm.activeThreadId}|${vm.messages.length}|${last?.content.length ?? 0}|${last?.toolCalls.length ?? 0}|${last?.plan?.steps.length ?? 0}|${last?.plan?.doneCount ?? 0}|${vm.sending}';
+    if (sig == _lastScrollSignature) return;
+    _lastScrollSignature = sig;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_scrollCtrl.hasClients) {
         _scrollCtrl.animateTo(
@@ -66,6 +75,7 @@ class _ChatScreenState extends State<ChatScreen> {
       listenable: vm,
       builder: (context, _) {
         return Scaffold(
+          key: _scaffoldKey,
           appBar: AppBar(
             title: Text(
               vm.activeThreadTitle,
@@ -74,6 +84,26 @@ class _ChatScreenState extends State<ChatScreen> {
               style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
             ),
             actions: <Widget>[
+              IconButton(
+                tooltip: 'Proactive Feed & Schedules',
+                icon: Badge(
+                  isLabelVisible: vm.unreadInboxCount > 0,
+                  backgroundColor: const Color(0xFF06B6D4),
+                  textColor: Colors.black,
+                  label: Text(
+                    vm.unreadInboxCount > 9 ? '9+' : '${vm.unreadInboxCount}',
+                    style: const TextStyle(
+                      fontSize: 9,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  child: const Icon(Icons.notifications_outlined),
+                ),
+                onPressed: () {
+                  vm.refreshProactive(surfaceErrors: true);
+                  _scaffoldKey.currentState?.openEndDrawer();
+                },
+              ),
               IconButton(
                 tooltip: 'Server connection settings',
                 icon: Icon(
@@ -89,6 +119,7 @@ class _ChatScreenState extends State<ChatScreen> {
               ),
             ],
           ),
+          endDrawer: ProactiveDrawer(viewModel: vm),
           drawer: Drawer(
             child: SafeArea(
               child: Column(
@@ -211,13 +242,22 @@ class _ChatScreenState extends State<ChatScreen> {
                         : ListView.builder(
                             controller: _scrollCtrl,
                             padding: const EdgeInsets.fromLTRB(14, 12, 14, 16),
-                            itemCount: vm.messages.length + (vm.sending ? 1 : 0),
+                            itemCount: vm.messages.length +
+                                (vm.sending && !vm.messages.any((m) => m.streaming)
+                                    ? 1
+                                    : 0),
                             itemBuilder: (_, idx) {
                               if (idx == vm.messages.length) {
                                 return const _GeneratingCard();
                               }
+                              final msg = vm.messages[idx];
+                              final isLastAssistant = msg.role == 'assistant' &&
+                                  idx == vm.messages.length - 1;
                               return _MessageBubble(
-                                message: vm.messages[idx],
+                                message: msg,
+                                isLastAssistant: isLastAssistant,
+                                sending: vm.sending,
+                                onQuickReply: (text) => vm.send(text),
                                 onApprove: () => vm.send('Approve'),
                                 onReject: () => vm.send('Reject'),
                               );
@@ -346,14 +386,228 @@ class _GeneratingCard extends StatelessWidget {
   }
 }
 
+class _PlanChecklistCard extends StatelessWidget {
+  const _PlanChecklistCard({required this.plan});
+
+  final ExecutionPlan plan;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: const Color(0xFF312E81).withValues(alpha: 0.22),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: const Color(0xFF6366F1).withValues(alpha: 0.32),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              const Icon(
+                Icons.checklist_rounded,
+                size: 16,
+                color: Color(0xFF818CF8),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  plan.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xFFC7D2FE),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                '${plan.doneCount}/${plan.steps.length} done',
+                style: const TextStyle(
+                  fontSize: 10,
+                  fontFamily: 'monospace',
+                  color: Color(0xFFA5B4FC),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          for (final step in plan.steps)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 3),
+              child: Row(
+                children: <Widget>[
+                  _stepIcon(step.status),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      step.title,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: step.status == 'done'
+                            ? RigPilotColors.textSecondary
+                            : RigPilotColors.textPrimary,
+                        decoration: step.status == 'done'
+                            ? TextDecoration.lineThrough
+                            : null,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _stepIcon(String status) {
+    switch (status) {
+      case 'done':
+        return const Icon(
+          Icons.check_circle_outline,
+          size: 14,
+          color: RigPilotColors.accentGreen,
+        );
+      case 'in_progress':
+        return Container(
+          width: 10,
+          height: 10,
+          margin: const EdgeInsets.symmetric(horizontal: 2),
+          decoration: const BoxDecoration(
+            shape: BoxShape.circle,
+            color: Color(0xFF22D3EE),
+          ),
+        );
+      case 'blocked':
+        return const Icon(
+          Icons.error_outline,
+          size: 14,
+          color: RigPilotColors.accentAmber,
+        );
+      default:
+        return Container(
+          width: 10,
+          height: 10,
+          margin: const EdgeInsets.symmetric(horizontal: 2),
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            border: Border.all(color: RigPilotColors.textMuted),
+          ),
+        );
+    }
+  }
+}
+
+class _AskUserCard extends StatelessWidget {
+  const _AskUserCard({
+    required this.toolCall,
+    required this.isLastAssistant,
+    required this.sending,
+    required this.onQuickReply,
+  });
+
+  final ToolCallItem toolCall;
+  final bool isLastAssistant;
+  final bool sending;
+  final ValueChanged<String> onQuickReply;
+
+  @override
+  Widget build(BuildContext context) {
+    final question = toolCall.question.isNotEmpty
+        ? toolCall.question
+        : 'Could you clarify how you would like to proceed?';
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: const Color(0xFF164E63).withValues(alpha: 0.25),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: const Color(0xFF06B6D4).withValues(alpha: 0.38),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          const Row(
+            children: <Widget>[
+              Icon(Icons.help_outline, size: 15, color: Color(0xFF67E8F9)),
+              SizedBox(width: 6),
+              Text(
+                'CLARIFICATION NEEDED',
+                style: TextStyle(
+                  fontSize: 10,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0.6,
+                  color: Color(0xFF67E8F9),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            question,
+            style: const TextStyle(
+              fontSize: 13,
+              height: 1.4,
+              color: RigPilotColors.textPrimary,
+            ),
+          ),
+          if (isLastAssistant && toolCall.options.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: <Widget>[
+                for (final opt in toolCall.options)
+                  OutlinedButton(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: const Color(0xFFCFFAFE),
+                      backgroundColor:
+                          const Color(0xFF06B6D4).withValues(alpha: 0.14),
+                      side: BorderSide(
+                        color: const Color(0xFF06B6D4).withValues(alpha: 0.45),
+                      ),
+                      shape: const StadiumBorder(),
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 8,
+                      ),
+                    ),
+                    onPressed: sending ? null : () => onQuickReply(opt),
+                    child: Text(opt, style: const TextStyle(fontSize: 12)),
+                  ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
 class _MessageBubble extends StatelessWidget {
   const _MessageBubble({
     required this.message,
+    required this.isLastAssistant,
+    required this.sending,
+    required this.onQuickReply,
     required this.onApprove,
     required this.onReject,
   });
 
   final ChatMessage message;
+  final bool isLastAssistant;
+  final bool sending;
+  final ValueChanged<String> onQuickReply;
   final VoidCallback onApprove;
   final VoidCallback onReject;
 
@@ -370,6 +624,16 @@ class _MessageBubble extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isUser = message.role == 'user';
+    final askUserCalls = message.toolCalls
+        .where((tc) => tc.needsUserInput)
+        .toList(growable: false);
+    final telemetry = message.telemetry;
+    final showTelemetry =
+        !isUser && !message.streaming && telemetry != null && telemetry.hasDisplayData;
+    final showFooter = !isUser &&
+        !message.streaming &&
+        (message.content.isNotEmpty || showTelemetry);
+
     return Align(
       alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
       child: Container(
@@ -392,9 +656,11 @@ class _MessageBubble extends StatelessWidget {
                     Container(
                       width: 8,
                       height: 8,
-                      decoration: const BoxDecoration(
+                      decoration: BoxDecoration(
                         shape: BoxShape.circle,
-                        color: RigPilotColors.accentGreen,
+                        color: message.streaming
+                            ? const Color(0xFF22D3EE)
+                            : RigPilotColors.accentGreen,
                       ),
                     ),
                     const SizedBox(width: 8),
@@ -402,9 +668,30 @@ class _MessageBubble extends StatelessWidget {
                       'Local Agent',
                       style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: RigPilotColors.textSecondary),
                     ),
+                    if (message.streaming) ...<Widget>[
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Text(
+                          message.statusText.isNotEmpty
+                              ? message.statusText
+                              : (message.thinking.isNotEmpty && message.content.isEmpty
+                                  ? 'Thinking…'
+                                  : 'Streaming…'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: Color(0xFF67E8F9),
+                          ),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
+
+            if (!isUser && message.plan != null && message.plan!.steps.isNotEmpty)
+              _PlanChecklistCard(plan: message.plan!),
 
             if (message.toolCalls.isNotEmpty) ...<Widget>[
               Wrap(
@@ -423,9 +710,19 @@ class _MessageBubble extends StatelessWidget {
                         mainAxisSize: MainAxisSize.min,
                         children: <Widget>[
                           Icon(
-                            tc.pendingApproval ? Icons.shield_outlined : Icons.check_circle_outline,
+                            tc.pendingApproval
+                                ? Icons.shield_outlined
+                                : (tc.needsUserInput
+                                    ? Icons.help_outline
+                                    : (tc.status == 'running'
+                                        ? Icons.autorenew
+                                        : Icons.check_circle_outline)),
                             size: 14,
-                            color: tc.pendingApproval ? RigPilotColors.accentAmber : RigPilotColors.accentGreen,
+                            color: tc.pendingApproval
+                                ? RigPilotColors.accentAmber
+                                : (tc.needsUserInput || tc.status == 'running'
+                                    ? const Color(0xFF22D3EE)
+                                    : RigPilotColors.accentGreen),
                           ),
                           const SizedBox(width: 6),
                           Text(
@@ -439,6 +736,15 @@ class _MessageBubble extends StatelessWidget {
               ),
               const SizedBox(height: 10),
             ],
+
+            if (!isUser && askUserCalls.isNotEmpty)
+              for (final tc in askUserCalls)
+                _AskUserCard(
+                  toolCall: tc,
+                  isLastAssistant: isLastAssistant,
+                  sending: sending,
+                  onQuickReply: onQuickReply,
+                ),
 
             if (message.images.isNotEmpty) ...<Widget>[
               Wrap(
@@ -455,6 +761,35 @@ class _MessageBubble extends StatelessWidget {
               ),
               if (message.content.isNotEmpty) const SizedBox(height: 10),
             ],
+
+            if (message.streaming &&
+                message.content.isEmpty &&
+                message.thinking.isEmpty &&
+                message.plan == null &&
+                message.toolCalls.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 4),
+                child: Row(
+                  children: <Widget>[
+                    SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Color(0xFF22D3EE),
+                      ),
+                    ),
+                    SizedBox(width: 10),
+                    Text(
+                      'Generating response…',
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: RigPilotColors.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
 
             if (message.content.isNotEmpty)
               isUser
@@ -489,13 +824,13 @@ class _MessageBubble extends StatelessWidget {
                       backgroundColor: RigPilotColors.accentGreen,
                       foregroundColor: Colors.black,
                     ),
-                    onPressed: onApprove,
+                    onPressed: sending ? null : onApprove,
                     icon: const Icon(Icons.check, size: 16),
                     label: const Text('Approve'),
                   ),
                   const SizedBox(width: 10),
                   OutlinedButton.icon(
-                    onPressed: onReject,
+                    onPressed: sending ? null : onReject,
                     icon: const Icon(Icons.close, size: 16),
                     label: const Text('Reject'),
                   ),
@@ -503,23 +838,55 @@ class _MessageBubble extends StatelessWidget {
               ),
             ],
 
-            if (!isUser && message.content.isNotEmpty) ...<Widget>[
+            if (showFooter) ...<Widget>[
               const SizedBox(height: 8),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: TextButton.icon(
-                  style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    foregroundColor: RigPilotColors.textSecondary,
-                  ),
-                  onPressed: () {
-                    Clipboard.setData(ClipboardData(text: message.content));
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('Copied reply'), duration: Duration(seconds: 1)),
-                    );
-                  },
-                  icon: const Icon(Icons.copy, size: 14),
-                  label: const Text('Copy', style: TextStyle(fontSize: 12)),
+              SizedBox(
+                width: double.infinity,
+                child: Wrap(
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: <Widget>[
+                    if (message.content.isNotEmpty)
+                      TextButton.icon(
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          foregroundColor: RigPilotColors.textSecondary,
+                        ),
+                        onPressed: () {
+                          Clipboard.setData(ClipboardData(text: message.content));
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('Copied reply'), duration: Duration(seconds: 1)),
+                          );
+                        },
+                        icon: const Icon(Icons.copy, size: 14),
+                        label: const Text('Copy', style: TextStyle(fontSize: 12)),
+                      ),
+                    if (showTelemetry)
+                      Tooltip(
+                        message: telemetry.tooltipText(),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.35),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: RigPilotColors.border),
+                          ),
+                          child: Text(
+                            telemetry.formatBadge(),
+                            style: const TextStyle(
+                              fontSize: 10,
+                              fontFamily: 'monospace',
+                              color: RigPilotColors.textSecondary,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
               ),
             ],

@@ -57,4 +57,78 @@ class ChatRepository {
         fileText: fileText,
         fileName: fileName,
       );
+
+  Future<ChatReply> streamMessage(
+    ServerConfig config, {
+    required String threadId,
+    required String message,
+    List<String> imageDataUrls = const <String>[],
+    String? model,
+    bool structuredMode = false,
+    String? fileText,
+    String? fileName,
+    void Function(ChatStreamEvent event)? onEvent,
+  }) =>
+      api.streamMessage(
+        config,
+        threadId: threadId,
+        message: message,
+        imageDataUrls: imageDataUrls,
+        model: model,
+        structuredMode: structuredMode,
+        fileText: fileText,
+        fileName: fileName,
+        onEvent: onEvent,
+      );
+
+  Future<InboxResponse> fetchInbox(
+    ServerConfig config, {
+    bool unreadOnly = false,
+    int limit = 50,
+  }) =>
+      api.fetchInbox(config, unreadOnly: unreadOnly, limit: limit);
+
+  Future<void> markInboxRead(ServerConfig config, int itemId) =>
+      api.markInboxRead(config, itemId);
+
+  Future<void> markAllInboxRead(ServerConfig config) =>
+      api.markAllInboxRead(config);
+
+  Future<void> deleteInboxItem(ServerConfig config, int itemId) =>
+      api.deleteInboxItem(config, itemId);
+
+  Future<List<ScheduledTask>> fetchSchedules(ServerConfig config) =>
+      api.fetchSchedules(config);
+
+  Future<ScheduledTask> createSchedule(
+    ServerConfig config, {
+    required String name,
+    String kind = 'prompt',
+    int intervalMinutes = 60,
+    int? delayMinutes,
+    bool oneShot = false,
+    String prompt = '',
+  }) =>
+      api.createSchedule(
+        config,
+        name: name,
+        kind: kind,
+        intervalMinutes: intervalMinutes,
+        delayMinutes: delayMinutes,
+        oneShot: oneShot,
+        prompt: prompt,
+      );
+
+  Future<ScheduledTask> updateSchedule(
+    ServerConfig config,
+    int taskId, {
+    bool? enabled,
+  }) =>
+      api.updateSchedule(config, taskId, enabled: enabled);
+
+  Future<void> deleteSchedule(ServerConfig config, int taskId) =>
+      api.deleteSchedule(config, taskId);
+
+  Future<ScheduleRunResult> runScheduleNow(ServerConfig config, int taskId) =>
+      api.runScheduleNow(config, taskId);
 }
