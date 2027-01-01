@@ -1,0 +1,79 @@
+name: Shorebird OTA Patch
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "lib/**"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "OTA action: patch (silent Dart update) or release (new baseline)"
+        required: true
+        default: patch
+        type: choice
+        options:
+          - patch
+          - release
+
+permissions:
+  contents: read
+
+jobs:
+  shorebird:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Shorebird configuration
+        id: check
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+        run: |
+          if [ -f "shorebird.yaml" ] && [ -n "$SHOREBIRD_TOKEN" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Shorebird OTA not activated yet. To enable silent Dart OTA: run 'shorebird init' locally, commit shorebird.yaml, and add the SHOREBIRD_TOKEN GitHub secret."
+          fi
+
+      - uses: actions/setup-java@v4
+        if: steps.check.outputs.ready == 'true'
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: shorebirdtech/setup-shorebird@v1
+        if: steps.check.outputs.ready == 'true'
+
+      - name: Configure persistent Android release signing
+        if: steps.check.outputs.ready == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            KEYSTORE_PATH="$RUNNER_TEMP/release-keystore.jks"
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_PATH"
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            echo "::error::ANDROID_KEYSTORE_* secrets are required for Shorebird Android releases/patches."
+            exit 1
+          fi
+
+      - name: Run Shorebird release or patch
+        if: steps.check.outputs.ready == 'true'
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+          ACTION_MODE: ${{ inputs.mode || 'patch' }}
+        run: |
+          if [ "$ACTION_MODE" = "release" ]; then
+            shorebird release android --artifact apk --no-confirm
+          else
+            shorebird patch android --no-confirm
+          fi

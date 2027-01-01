@@ -12,6 +12,7 @@ import 'package:rigpilot/data/repositories/chat_repository.dart';
 import 'package:rigpilot/data/services/app_update_service.dart';
 import 'package:rigpilot/data/services/rigpilot_api.dart';
 import 'package:rigpilot/data/services/settings_store.dart';
+import 'package:rigpilot/data/services/tts_service.dart';
 import 'package:rigpilot/main.dart';
 import 'package:rigpilot/ui/features/chat/view_models/chat_view_model.dart';
 import 'package:rigpilot/ui/features/chat/views/chat_screen.dart';
@@ -989,5 +990,349 @@ void main() {
 
     expect(find.text('App Updates'), findsOneWidget);
     expect(find.text('Update available: v1.0.0 (#7)'), findsWidgets);
+  });
+
+  test('stripMarkdownForSpeech and TtsService handle Kokoro audio and local fallback', () async {
+    final tmpDir = Directory.systemTemp.createTempSync('rigpilot_tts_test_');
+    addTearDown(() {
+      if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
+    });
+
+    final cleaned = stripMarkdownForSpeech(
+      '<think>hidden thought</think>**Hello** `world`! Check [docs](https://example.com).\n```dart\nprint(1);\n```',
+    );
+    expect(cleaned, isNot(contains('hidden thought')));
+    expect(cleaned, contains('Hello world!'));
+    expect(cleaned, contains('docs'));
+    expect(cleaned, contains('code block omitted.'));
+
+    var return501 = false;
+    final playedPaths = <String>[];
+    final spokenLocal = <String>[];
+
+    final client = _FakeHttpClient((req) async {
+      if (req.uri.path == '/api/tts/status') {
+        return _jsonResp(<String, dynamic>{
+          'ok': true,
+          'engine': 'kokoro',
+          'voice': 'af_heart',
+          'voices': <String>['af_heart', 'am_michael'],
+        });
+      }
+      if (req.uri.path == '/api/tts') {
+        expect(req.headers['CF-Access-Client-Id'], 'id-tts');
+        if (return501) {
+          return _jsonResp(<String, dynamic>{'error': 'unavailable'}, status: 501);
+        }
+        return http.StreamedResponse(
+          Stream<List<int>>.value(<int>[0x49, 0x44, 0x33, 0x03]),
+          200,
+          headers: const <String, String>{'content-type': 'audio/mpeg'},
+        );
+      }
+      return _jsonResp(<String, dynamic>{'error': 'not found'}, status: 404);
+    });
+
+    const cfg = ServerConfig(
+      baseUrl: 'https://chat.example.com',
+      authMode: AuthMode.cloudflareServiceToken,
+      cfClientId: 'id-tts',
+      cfClientSecret: 'sec-tts',
+    );
+
+    final tts = TtsService(
+      client: client,
+      isAndroidOverride: true,
+      getCacheDirOverride: () async => tmpDir.path,
+      playAudioOverride: (path) async {
+        playedPaths.add(path);
+        return true;
+      },
+      speakLocalOverride: (text, speed) async {
+        spokenLocal.add(text);
+        return true;
+      },
+    );
+
+    final status = await tts.fetchStatus(cfg);
+    expect(status.engine, 'kokoro');
+    expect(status.usesBackendAudio, isTrue);
+    expect(status.voices, const <String>['af_heart', 'am_michael']);
+
+    await tts.speakText(cfg, 'Hello there.', status: status);
+    expect(playedPaths.length, 1);
+    expect(spokenLocal, isEmpty);
+
+    return501 = true;
+    await tts.speakText(cfg, 'Fallback test.', status: status);
+    expect(spokenLocal, const <String>['Fallback test.']);
+  });
+
+  test('RigPilotApi supports Memory, Profile, and Community endpoints with auth headers', () async {
+    final client = _FakeHttpClient((req) async {
+      if (req.uri.path == '/api/memory' && req.method == 'GET') {
+        return _jsonResp(<Map<String, dynamic>>[
+          <String, dynamic>{
+            'id': 1,
+            'category': 'preference',
+            'content': 'Prefer concise answers',
+            'updated_at': '2026-12-31 12:00:00',
+          },
+        ]);
+      }
+      if (req.uri.path == '/api/memory/status') {
+        return _jsonResp(<String, dynamic>{
+          'ok': true,
+          'embedding_model': 'nomic-embed-text-v1.5',
+          'embeddings_cached': 12,
+          'semantic_active': true,
+        });
+      }
+      if (req.uri.path == '/api/profile' && req.method == 'GET') {
+        return _jsonResp(<String, dynamic>{
+          'name': 'RigPilot',
+          'persona': 'Sharp assistant',
+          'boundaries': 'Ask before pushing',
+          'ongoing_projects': 'rigpilot-app',
+          'scratchpad': '- ship OTA',
+        });
+      }
+      if (req.uri.path == '/api/community' && req.method == 'GET') {
+        final bytes = utf8.encode(jsonEncode(<Map<String, dynamic>>[
+          <String, dynamic>{
+            'id': 5,
+            'author_email': 'alice@example.com',
+            'author_label': 'Alice',
+            'role': 'user',
+            'content': 'Hey team!',
+          },
+        ]));
+        return http.StreamedResponse(
+          Stream<List<int>>.value(bytes),
+          200,
+          headers: const <String, String>{
+            'content-type': 'application/json',
+            'x-current-user-email': 'owner@example.com',
+            'x-is-owner': '1',
+          },
+        );
+      }
+      return _jsonResp(<String, dynamic>{'error': 'unexpected'}, status: 404);
+    });
+
+    final api = RigPilotApi(client: client);
+    const cfg = ServerConfig(
+      baseUrl: 'https://chat.example.com',
+      authMode: AuthMode.bearerToken,
+      bearerToken: 'tok-mem',
+    );
+
+    final mems = await api.fetchUserMemories(cfg);
+    expect(mems.single.category, 'preference');
+    final mStatus = await api.fetchMemoryStatus(cfg);
+    expect(mStatus.pillLabel, 'Embeddings: nomic-embed-text-v1.5');
+    final prof = await api.fetchAgentProfile(cfg);
+    expect(prof.name, 'RigPilot');
+    final feed = await api.fetchCommunityMessages(cfg);
+    expect(feed.isOwner, isTrue);
+    expect(feed.currentUser, 'owner@example.com');
+    expect(feed.messages.single.displayAuthor, 'Alice');
+
+    for (final req in client.requests) {
+      expect(req.headers['Authorization'], 'Bearer tok-mem');
+    }
+  });
+
+  testWidgets('ChatScreen supports Read Aloud, Speak button, Memory & Identity drawer, and Community Board drawer', (tester) async {
+    tester.view.physicalSize = const Size(800, 1200);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final spokenTexts = <String>[];
+    final postedCommunity = <String>[];
+    var savedProfileName = '';
+
+    final client = _FakeHttpClient((req) async {
+      if (req.uri.path == '/api/threads') {
+        return _jsonResp(<Map<String, dynamic>>[
+          <String, dynamic>{'id': 1, 'title': 'Main Chat'},
+        ]);
+      }
+      if (req.uri.path == '/api/models') {
+        return _jsonResp(<String>['google/gemma-4-e4b']);
+      }
+      if (req.uri.path == '/api/mentions') {
+        return _jsonResp(<String, dynamic>{'is_owner': true});
+      }
+      if (req.uri.path == '/api/inbox') {
+        return _jsonResp(<String, dynamic>{'unread_count': 0, 'items': <Object>[]});
+      }
+      if (req.uri.path == '/api/schedules') {
+        return _jsonResp(<Object>[]);
+      }
+      if (req.uri.path == '/api/tts/status') {
+        return _jsonResp(<String, dynamic>{
+          'ok': true,
+          'engine': 'kokoro',
+          'voice': 'af_heart',
+          'voices': <String>['af_heart', 'bm_george'],
+        });
+      }
+      if (req.uri.path == '/api/tts') {
+        return _jsonResp(<String, dynamic>{'error': 'fallback'}, status: 501);
+      }
+      if (req.uri.path == '/api/threads/1/messages') {
+        return _jsonResp(<Map<String, dynamic>>[
+          <String, dynamic>{
+            'id': 10,
+            'role': 'assistant',
+            'content': 'Systems look great today.',
+          },
+        ]);
+      }
+      if (req.uri.path == '/api/memory' && req.method == 'GET') {
+        return _jsonResp(<Map<String, dynamic>>[
+          <String, dynamic>{
+            'id': 1,
+            'category': 'workflow',
+            'content': 'Run flutter analyze before pushing',
+            'updated_at': '2026-12-31 12:00:00',
+          },
+        ]);
+      }
+      if (req.uri.path == '/api/memory/status') {
+        return _jsonResp(<String, dynamic>{'ok': true, 'semantic_active': false});
+      }
+      if (req.uri.path == '/api/profile' && req.method == 'GET') {
+        return _jsonResp(<String, dynamic>{
+          'name': 'Local Agent',
+          'persona': 'Helpful partner',
+        });
+      }
+      if (req.uri.path == '/api/profile' && req.method == 'POST') {
+        final body = jsonDecode(req.body) as Map<String, dynamic>;
+        savedProfileName = (body['name'] ?? '').toString();
+        return _jsonResp(<String, dynamic>{
+          'ok': true,
+          'profile': <String, dynamic>{
+            'name': savedProfileName,
+            'persona': body['persona'],
+            'updated_at': '2026-12-31 15:00:00',
+          },
+        });
+      }
+      if (req.uri.path == '/api/community' && req.method == 'GET') {
+        final bytes = utf8.encode(jsonEncode(<Map<String, dynamic>>[
+          <String, dynamic>{
+            'id': 1,
+            'author_email': 'friend@example.com',
+            'author_label': 'Friend',
+            'role': 'user',
+            'content': 'Anyone testing Kokoro?',
+          },
+        ]));
+        return http.StreamedResponse(
+          Stream<List<int>>.value(bytes),
+          200,
+          headers: const <String, String>{
+            'content-type': 'application/json',
+            'x-current-user-email': 'owner@example.com',
+            'x-is-owner': '1',
+          },
+        );
+      }
+      if (req.uri.path == '/api/community' && req.method == 'POST') {
+        final body = jsonDecode(req.body) as Map<String, dynamic>;
+        final msgText = (body['content'] ?? '').toString();
+        postedCommunity.add(msgText);
+        return _jsonResp(<String, dynamic>{
+          'id': 2,
+          'author_email': 'owner@example.com',
+          'author_label': 'owner',
+          'role': 'user',
+          'content': msgText,
+        }, status: 201);
+      }
+      return _jsonResp(<String, dynamic>{'ok': true});
+    });
+
+    final ttsService = TtsService(
+      client: client,
+      isAndroidOverride: true,
+      stopOverride: () async {},
+      getCacheDirOverride: () async => '',
+      speakLocalOverride: (text, speed) async {
+        spokenTexts.add(text);
+        return true;
+      },
+    );
+
+    final repo = ChatRepository(
+      api: RigPilotApi(client: client),
+      store: SettingsStore(),
+    );
+    final vm = ChatViewModel(repository: repo, ttsService: ttsService);
+    await vm.init();
+    await vm.updateServerConfig(
+      const ServerConfig(
+        baseUrl: 'https://chat.example.com',
+        authMode: AuthMode.bearerToken,
+        bearerToken: 'tok-ui',
+      ),
+    );
+
+    await tester.pumpWidget(RigPilotApp(viewModel: vm));
+    await tester.pumpAndSettle();
+
+    // Toggle Read Aloud in AppBar
+    await tester.tap(find.byTooltip('Auto Read Aloud (kokoro)'));
+    await tester.pumpAndSettle();
+    expect(vm.readAloud, isTrue);
+
+    // Tap per-message Speak button
+    await tester.tap(find.text('Speak'));
+    await tester.pumpAndSettle();
+    expect(spokenTexts, const <String>['Systems look great today.']);
+
+    // Open left drawer -> Memory & Identity
+    final scaffoldState = tester.state<ScaffoldState>(find.byType(Scaffold));
+    scaffoldState.openDrawer();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Memory & Identity'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Run flutter analyze before pushing'), findsOneWidget);
+    expect(find.text('FTS5 Hybrid'), findsOneWidget);
+
+    await tester.tap(find.text('Identity & Goals'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Local Agent'),
+      'Jarvis',
+    );
+    await tester.tap(find.text('Save Identity'));
+    await tester.pumpAndSettle();
+    expect(savedProfileName, 'Jarvis');
+
+    // Close end drawer, then open Community Board
+    Navigator.of(tester.element(find.text('Save Identity'))).pop();
+    await tester.pumpAndSettle();
+    scaffoldState.openDrawer();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Community Board'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Anyone testing Kokoro?'), findsOneWidget);
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Share a message... (@gemma or @ai for AI)'),
+      '@gemma hello',
+    );
+    await tester.tap(find.byTooltip('Send community message'));
+    await tester.pumpAndSettle();
+    expect(postedCommunity, const <String>['@gemma hello']);
+
+    // Close Community drawer to dispose its periodic refresh timer cleanly
+    await tester.tap(find.byTooltip('Close Community Board'));
+    await tester.pumpAndSettle();
   });
 }

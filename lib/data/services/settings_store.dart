@@ -11,6 +11,8 @@ class SettingsStore {
   static const _kModel = 'rigpilot_selected_model';
   static const _kStructured = 'rigpilot_structured_mode';
   static const _kActiveThread = 'rigpilot_active_thread';
+  static const _kReadAloud = 'rigpilot_read_aloud';
+  static const _kTtsVoice = 'rigpilot_tts_voice';
 
   Future<ServerConfig> loadConfig() async {
     final prefs = await SharedPreferences.getInstance();
@@ -62,5 +64,25 @@ class SettingsStore {
   Future<void> saveActiveThreadId(String id) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kActiveThread, id);
+  }
+
+  Future<bool> loadReadAloud() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_kReadAloud) ?? false;
+  }
+
+  Future<void> saveReadAloud(bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kReadAloud, enabled);
+  }
+
+  Future<String> loadTtsVoice() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(_kTtsVoice) ?? '';
+  }
+
+  Future<void> saveTtsVoice(String voice) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kTtsVoice, voice);
   }
 }

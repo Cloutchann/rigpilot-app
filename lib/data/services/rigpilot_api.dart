@@ -599,6 +599,210 @@ class RigPilotApi {
     return ScheduleRunResult(ok: true, taskId: taskId);
   }
 
+  Future<List<UserMemory>> fetchUserMemories(
+    ServerConfig config, {
+    String category = '',
+  }) async {
+    final query =
+        category.trim().isNotEmpty ? '?category=${Uri.encodeQueryComponent(category.trim())}' : '';
+    final resp = await _client
+        .get(_uri(config, '/api/memory$query'), headers: config.authHeaders())
+        .timeout(const Duration(seconds: 10));
+    _checkStatus(resp, 'Load memories');
+    final decoded = jsonDecode(resp.body);
+    if (decoded is List) {
+      return decoded
+          .whereType<Map<String, dynamic>>()
+          .map(UserMemory.fromJson)
+          .toList();
+    }
+    return const <UserMemory>[];
+  }
+
+  Future<UserMemory> saveUserMemory(
+    ServerConfig config, {
+    required String content,
+    String category = 'general',
+    int? memoryId,
+  }) async {
+    final payload = <String, dynamic>{
+      'content': content.trim(),
+      'category': category.trim().isNotEmpty ? category.trim() : 'general',
+    };
+    if (memoryId != null) {
+      payload['id'] = memoryId;
+    }
+    final resp = await _client
+        .post(
+          _uri(config, '/api/memory'),
+          headers: <String, String>{
+            ...config.authHeaders(),
+            'Content-Type': 'application/json; charset=UTF-8',
+          },
+          body: jsonEncode(payload),
+        )
+        .timeout(const Duration(seconds: 10));
+    _checkStatus(resp, 'Save memory');
+    final decoded = jsonDecode(resp.body) as Map<String, dynamic>;
+    final rawMem = decoded['memory'];
+    if (rawMem is Map<String, dynamic>) {
+      return UserMemory.fromJson(rawMem);
+    }
+    return UserMemory.fromJson(decoded);
+  }
+
+  Future<void> deleteUserMemory(ServerConfig config, int memoryId) async {
+    final resp = await _client
+        .delete(
+          _uri(config, '/api/memory/$memoryId'),
+          headers: config.authHeaders(),
+        )
+        .timeout(const Duration(seconds: 10));
+    _checkStatus(resp, 'Delete memory');
+  }
+
+  Future<int> consolidateMemories(ServerConfig config) async {
+    final resp = await _client
+        .post(
+          _uri(config, '/api/memory/consolidate'),
+          headers: config.authHeaders(),
+        )
+        .timeout(const Duration(seconds: 30));
+    _checkStatus(resp, 'Deduplicate memories');
+    final decoded = jsonDecode(resp.body);
+    if (decoded is Map<String, dynamic>) {
+      final raw = decoded['removed'];
+      if (raw is int) return raw;
+      return int.tryParse('$raw') ?? 0;
+    }
+    return 0;
+  }
+
+  Future<MemoryStatus> fetchMemoryStatus(ServerConfig config) async {
+    final resp = await _client
+        .get(_uri(config, '/api/memory/status'), headers: config.authHeaders())
+        .timeout(const Duration(seconds: 10));
+    _checkStatus(resp, 'Load memory status');
+    final decoded = jsonDecode(resp.body);
+    if (decoded is Map<String, dynamic>) {
+      return MemoryStatus.fromJson(decoded);
+    }
+    return const MemoryStatus();
+  }
+
+  Future<int> reindexMemories(ServerConfig config) async {
+    final resp = await _client
+        .post(
+          _uri(config, '/api/memory/reindex'),
+          headers: config.authHeaders(),
+        )
+        .timeout(const Duration(seconds: 60));
+    _checkStatus(resp, 'Reindex memories');
+    final decoded = jsonDecode(resp.body);
+    if (decoded is Map<String, dynamic>) {
+      final embeddings = decoded['embeddings'];
+      if (embeddings is Map<String, dynamic>) {
+        final raw = embeddings['computed'];
+        if (raw is int) return raw;
+        return int.tryParse('$raw') ?? 0;
+      }
+    }
+    return 0;
+  }
+
+  Future<AgentProfile> fetchAgentProfile(ServerConfig config) async {
+    final resp = await _client
+        .get(_uri(config, '/api/profile'), headers: config.authHeaders())
+        .timeout(const Duration(seconds: 10));
+    _checkStatus(resp, 'Load agent profile');
+    final decoded = jsonDecode(resp.body);
+    if (decoded is Map<String, dynamic>) {
+      return AgentProfile.fromJson(decoded);
+    }
+    return const AgentProfile();
+  }
+
+  Future<AgentProfile> saveAgentProfile(
+    ServerConfig config,
+    AgentProfile profile,
+  ) async {
+    final resp = await _client
+        .post(
+          _uri(config, '/api/profile'),
+          headers: <String, String>{
+            ...config.authHeaders(),
+            'Content-Type': 'application/json; charset=UTF-8',
+          },
+          body: jsonEncode(profile.toJson()),
+        )
+        .timeout(const Duration(seconds: 10));
+    _checkStatus(resp, 'Save agent profile');
+    final decoded = jsonDecode(resp.body) as Map<String, dynamic>;
+    final rawProfile = decoded['profile'];
+    if (rawProfile is Map<String, dynamic>) {
+      return AgentProfile.fromJson(rawProfile);
+    }
+    return AgentProfile.fromJson(decoded);
+  }
+
+  Future<CommunityFeed> fetchCommunityMessages(ServerConfig config) async {
+    final resp = await _client
+        .get(_uri(config, '/api/community'), headers: config.authHeaders())
+        .timeout(const Duration(seconds: 10));
+    _checkStatus(resp, 'Load community board');
+    final currentUser = resp.headers['x-current-user-email'] ?? '';
+    final isOwner = resp.headers['x-is-owner'] == '1';
+    final decoded = jsonDecode(resp.body);
+    final rawList = decoded is List
+        ? decoded
+        : (decoded is Map<String, dynamic> && decoded['messages'] is List
+            ? decoded['messages'] as List
+            : const <dynamic>[]);
+    final messages = rawList
+        .whereType<Map<String, dynamic>>()
+        .map(CommunityMessage.fromJson)
+        .toList();
+    return CommunityFeed(
+      messages: messages,
+      currentUser: currentUser,
+      isOwner: isOwner,
+    );
+  }
+
+  Future<CommunityMessage> postCommunityMessage(
+    ServerConfig config, {
+    required String content,
+    int? replyToId,
+  }) async {
+    final payload = <String, dynamic>{'content': content.trim()};
+    if (replyToId != null) {
+      payload['reply_to_id'] = replyToId;
+    }
+    final resp = await _client
+        .post(
+          _uri(config, '/api/community'),
+          headers: <String, String>{
+            ...config.authHeaders(),
+            'Content-Type': 'application/json; charset=UTF-8',
+          },
+          body: jsonEncode(payload),
+        )
+        .timeout(const Duration(seconds: 180));
+    _checkStatus(resp, 'Post community message');
+    final decoded = jsonDecode(resp.body) as Map<String, dynamic>;
+    return CommunityMessage.fromJson(decoded);
+  }
+
+  Future<void> deleteCommunityMessage(ServerConfig config, int id) async {
+    final resp = await _client
+        .delete(
+          _uri(config, '/api/community/$id'),
+          headers: config.authHeaders(),
+        )
+        .timeout(const Duration(seconds: 10));
+    _checkStatus(resp, 'Delete community message');
+  }
+
   Future<bool> toggleStop(ServerConfig config, {required bool currentlyStopped}) async {
     final path = currentlyStopped ? '/api/resume' : '/api/stop';
     final resp = await _client

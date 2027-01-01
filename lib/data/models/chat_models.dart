@@ -714,3 +714,194 @@ class AttachedFile {
   final String name;
   final String text;
 }
+
+class TtsStatus {
+  const TtsStatus({
+    this.engine = 'browser',
+    this.voice = 'default',
+    this.voices = const <String>['default'],
+    this.available = true,
+  });
+
+  final String engine;
+  final String voice;
+  final List<String> voices;
+  final bool available;
+
+  bool get usesBackendAudio => engine == 'kokoro' || engine == 'piper';
+
+  factory TtsStatus.fromJson(Map<String, dynamic> json) {
+    final engine = (json['engine'] ?? 'browser').toString().trim();
+    final voice = (json['voice'] ?? 'default').toString().trim();
+    final rawVoices = json['voices'];
+    final voices = rawVoices is List
+        ? rawVoices
+            .map((e) => e.toString().trim())
+            .where((e) => e.isNotEmpty)
+            .toList()
+        : <String>[];
+    if (voices.isEmpty) {
+      voices.add(voice.isNotEmpty ? voice : 'default');
+    }
+    return TtsStatus(
+      engine: engine.isNotEmpty ? engine : 'browser',
+      voice: voice.isNotEmpty ? voice : voices.first,
+      voices: voices,
+      available: json['available'] != false,
+    );
+  }
+}
+
+class UserMemory {
+  const UserMemory({
+    required this.id,
+    this.category = 'general',
+    required this.content,
+    this.updatedAt = '',
+  });
+
+  final int id;
+  final String category;
+  final String content;
+  final String updatedAt;
+
+  factory UserMemory.fromJson(Map<String, dynamic> json) {
+    final rawId = json['id'];
+    return UserMemory(
+      id: rawId is int ? rawId : int.tryParse('$rawId') ?? 0,
+      category: (json['category'] ?? 'general').toString(),
+      content: (json['content'] ?? '').toString(),
+      updatedAt: (json['updated_at'] ?? '').toString(),
+    );
+  }
+}
+
+class MemoryStatus {
+  const MemoryStatus({
+    this.ok = false,
+    this.embeddingModel,
+    this.embeddingsCached = 0,
+    this.semanticActive = false,
+  });
+
+  final bool ok;
+  final String? embeddingModel;
+  final int embeddingsCached;
+  final bool semanticActive;
+
+  String get pillLabel {
+    final model = embeddingModel?.trim() ?? '';
+    if (model.isEmpty) return 'FTS5 Hybrid';
+    final shortName = model.split('/').last;
+    final clipped =
+        shortName.length > 22 ? shortName.substring(0, 22) : shortName;
+    return 'Embeddings: $clipped';
+  }
+
+  factory MemoryStatus.fromJson(Map<String, dynamic> json) {
+    final rawCached = json['embeddings_cached'];
+    final model = json['embedding_model']?.toString();
+    return MemoryStatus(
+      ok: json['ok'] == true,
+      embeddingModel: (model != null && model.trim().isNotEmpty) ? model : null,
+      embeddingsCached:
+          rawCached is int ? rawCached : int.tryParse('$rawCached') ?? 0,
+      semanticActive: json['semantic_active'] == true,
+    );
+  }
+}
+
+class AgentProfile {
+  const AgentProfile({
+    this.name = 'Local Agent',
+    this.persona = '',
+    this.boundaries = '',
+    this.ongoingProjects = '',
+    this.scratchpad = '',
+    this.updatedAt = '',
+  });
+
+  final String name;
+  final String persona;
+  final String boundaries;
+  final String ongoingProjects;
+  final String scratchpad;
+  final String updatedAt;
+
+  factory AgentProfile.fromJson(Map<String, dynamic> json) {
+    final rawName = (json['name'] ?? '').toString().trim();
+    return AgentProfile(
+      name: rawName.isNotEmpty ? rawName : 'Local Agent',
+      persona: (json['persona'] ?? '').toString(),
+      boundaries: (json['boundaries'] ?? '').toString(),
+      ongoingProjects: (json['ongoing_projects'] ?? '').toString(),
+      scratchpad: (json['scratchpad'] ?? '').toString(),
+      updatedAt: (json['updated_at'] ?? '').toString(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'name': name.trim().isNotEmpty ? name.trim() : 'Local Agent',
+        'persona': persona,
+        'boundaries': boundaries,
+        'ongoing_projects': ongoingProjects,
+        'scratchpad': scratchpad,
+      };
+}
+
+class CommunityMessage {
+  const CommunityMessage({
+    required this.id,
+    this.authorEmail = '',
+    this.authorLabel = '',
+    this.role = 'user',
+    required this.content,
+    this.modelName = '',
+    this.replyToId,
+    this.createdAt = '',
+  });
+
+  final int id;
+  final String authorEmail;
+  final String authorLabel;
+  final String role;
+  final String content;
+  final String modelName;
+  final int? replyToId;
+  final String createdAt;
+
+  String get displayAuthor {
+    if (authorLabel.trim().isNotEmpty) return authorLabel.trim();
+    if (authorEmail.contains('@')) return authorEmail.split('@').first;
+    return authorEmail.trim().isNotEmpty ? authorEmail.trim() : 'User';
+  }
+
+  factory CommunityMessage.fromJson(Map<String, dynamic> json) {
+    final rawId = json['id'];
+    final rawReply = json['reply_to_id'];
+    return CommunityMessage(
+      id: rawId is int ? rawId : int.tryParse('$rawId') ?? 0,
+      authorEmail: (json['author_email'] ?? '').toString(),
+      authorLabel: (json['author_label'] ?? '').toString(),
+      role: (json['role'] ?? 'user').toString(),
+      content: (json['content'] ?? '').toString(),
+      modelName: (json['model_name'] ?? '').toString(),
+      replyToId: rawReply is int
+          ? rawReply
+          : (rawReply != null ? int.tryParse('$rawReply') : null),
+      createdAt: (json['created_at'] ?? '').toString(),
+    );
+  }
+}
+
+class CommunityFeed {
+  const CommunityFeed({
+    this.messages = const <CommunityMessage>[],
+    this.currentUser = '',
+    this.isOwner = false,
+  });
+
+  final List<CommunityMessage> messages;
+  final String currentUser;
+  final bool isOwner;
+}

@@ -131,4 +131,66 @@ class ChatRepository {
 
   Future<ScheduleRunResult> runScheduleNow(ServerConfig config, int taskId) =>
       api.runScheduleNow(config, taskId);
+
+  Future<bool> loadReadAloud() => store.loadReadAloud();
+  Future<void> saveReadAloud(bool enabled) => store.saveReadAloud(enabled);
+  Future<String> loadTtsVoice() => store.loadTtsVoice();
+  Future<void> saveTtsVoice(String voice) => store.saveTtsVoice(voice);
+
+  Future<List<UserMemory>> fetchUserMemories(
+    ServerConfig config, {
+    String category = '',
+  }) =>
+      api.fetchUserMemories(config, category: category);
+
+  Future<UserMemory> saveUserMemory(
+    ServerConfig config, {
+    required String content,
+    String category = 'general',
+    int? memoryId,
+  }) =>
+      api.saveUserMemory(
+        config,
+        content: content,
+        category: category,
+        memoryId: memoryId,
+      );
+
+  Future<void> deleteUserMemory(ServerConfig config, int memoryId) =>
+      api.deleteUserMemory(config, memoryId);
+
+  Future<int> consolidateMemories(ServerConfig config) =>
+      api.consolidateMemories(config);
+
+  Future<MemoryStatus> fetchMemoryStatus(ServerConfig config) =>
+      api.fetchMemoryStatus(config);
+
+  Future<int> reindexMemories(ServerConfig config) =>
+      api.reindexMemories(config);
+
+  Future<AgentProfile> fetchAgentProfile(ServerConfig config) =>
+      api.fetchAgentProfile(config);
+
+  Future<AgentProfile> saveAgentProfile(
+    ServerConfig config,
+    AgentProfile profile,
+  ) =>
+      api.saveAgentProfile(config, profile);
+
+  Future<CommunityFeed> fetchCommunityMessages(ServerConfig config) =>
+      api.fetchCommunityMessages(config);
+
+  Future<CommunityMessage> postCommunityMessage(
+    ServerConfig config, {
+    required String content,
+    int? replyToId,
+  }) =>
+      api.postCommunityMessage(
+        config,
+        content: content,
+        replyToId: replyToId,
+      );
+
+  Future<void> deleteCommunityMessage(ServerConfig config, int id) =>
+      api.deleteCommunityMessage(config, id);
 }

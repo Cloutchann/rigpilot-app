@@ -6,16 +6,20 @@ import 'package:flutter/foundation.dart';
 import '../../../../data/models/chat_models.dart';
 import '../../../../data/repositories/chat_repository.dart';
 import '../../../../data/services/app_update_service.dart';
+import '../../../../data/services/tts_service.dart';
 
 class ChatViewModel extends ChangeNotifier {
   ChatViewModel({
     required this.repository,
     AppUpdateService? updateService,
+    TtsService? ttsService,
     this.autoCheckUpdates = false,
-  }) : _updateService = updateService ?? AppUpdateService();
+  })  : _updateService = updateService ?? AppUpdateService(),
+        _ttsService = ttsService ?? TtsService();
 
   final ChatRepository repository;
   final AppUpdateService _updateService;
+  final TtsService _ttsService;
   final bool autoCheckUpdates;
 
   static const int maxImages = 4;
@@ -105,6 +109,48 @@ class ChatViewModel extends ChangeNotifier {
   bool get hasAvailableUpdate =>
       _availableUpdate != null && !_updateBannerDismissed;
 
+  TtsStatus _ttsStatus = const TtsStatus();
+  TtsStatus get ttsStatus => _ttsStatus;
+
+  bool _readAloud = false;
+  bool get readAloud => _readAloud;
+
+  String _ttsVoice = '';
+  String get ttsVoice => _ttsVoice;
+
+  bool _speaking = false;
+  bool get speaking => _speaking;
+
+  String? _speakingMessageKey;
+  String? get speakingMessageKey => _speakingMessageKey;
+
+  List<UserMemory> _userMemories = const <UserMemory>[];
+  List<UserMemory> get userMemories => _userMemories;
+
+  MemoryStatus _memoryStatus = const MemoryStatus();
+  MemoryStatus get memoryStatus => _memoryStatus;
+
+  AgentProfile _agentProfile = const AgentProfile();
+  AgentProfile get agentProfile => _agentProfile;
+
+  bool _loadingMemory = false;
+  bool get loadingMemory => _loadingMemory;
+
+  List<CommunityMessage> _communityMessages = const <CommunityMessage>[];
+  List<CommunityMessage> get communityMessages => _communityMessages;
+
+  String _communityCurrentUser = '';
+  String get communityCurrentUser => _communityCurrentUser;
+
+  bool _communityIsOwner = false;
+  bool get communityIsOwner => _communityIsOwner;
+
+  bool _loadingCommunity = false;
+  bool get loadingCommunity => _loadingCommunity;
+
+  bool _sendingCommunity = false;
+  bool get sendingCommunity => _sendingCommunity;
+
   String get activeThreadTitle {
     for (final t in _threads) {
       if (t.id == _activeThreadId) return t.title;
@@ -117,6 +163,8 @@ class ChatViewModel extends ChangeNotifier {
     _selectedModel = await repository.loadSelectedModel();
     _structuredMode = await repository.loadStructuredMode();
     _activeThreadId = await repository.loadActiveThreadId();
+    _readAloud = await repository.loadReadAloud();
+    _ttsVoice = await repository.loadTtsVoice();
     if (autoCheckUpdates) {
       try {
         _installedVersion = await _updateService.getInstalledVersion();
@@ -237,6 +285,221 @@ class ChatViewModel extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> toggleReadAloud() async {
+    _readAloud = !_readAloud;
+    await repository.saveReadAloud(_readAloud);
+    if (!_readAloud) {
+      await stopSpeaking();
+    }
+    notifyListeners();
+  }
+
+  Future<void> selectTtsVoice(String voice) async {
+    _ttsVoice = voice.trim();
+    await repository.saveTtsVoice(_ttsVoice);
+    notifyListeners();
+  }
+
+  Future<void> speakMessage(String text, {String? messageKey}) async {
+    if (_speaking &&
+        messageKey != null &&
+        _speakingMessageKey == messageKey) {
+      await stopSpeaking();
+      return;
+    }
+    final cleanCheck = stripMarkdownForSpeech(text);
+    if (cleanCheck.isEmpty) return;
+    _speaking = true;
+    _speakingMessageKey = messageKey;
+    notifyListeners();
+    try {
+      await _ttsService.speakText(
+        _config,
+        text,
+        status: _ttsStatus,
+        voice: _ttsVoice.isNotEmpty ? _ttsVoice : _ttsStatus.voice,
+      );
+    } finally {
+      if (_speakingMessageKey == messageKey) {
+        _speaking = false;
+        _speakingMessageKey = null;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> stopSpeaking() async {
+    _speaking = false;
+    _speakingMessageKey = null;
+    notifyListeners();
+    await _ttsService.stop();
+  }
+
+  Future<void> refreshMemoryPanel({bool surfaceErrors = false}) async {
+    if (!_config.isConfigured) return;
+    _loadingMemory = true;
+    notifyListeners();
+    try {
+      final results = await Future.wait<dynamic>(<Future<dynamic>>[
+        repository.fetchUserMemories(_config),
+        repository.fetchMemoryStatus(_config).catchError((_) => const MemoryStatus()),
+        repository.fetchAgentProfile(_config).catchError((_) => const AgentProfile()),
+      ]);
+      _userMemories = results[0] as List<UserMemory>;
+      _memoryStatus = results[1] as MemoryStatus;
+      _agentProfile = results[2] as AgentProfile;
+    } catch (e) {
+      if (surfaceErrors) _error = e.toString();
+    } finally {
+      _loadingMemory = false;
+      notifyListeners();
+    }
+  }
+
+  Future<bool> saveUserMemory({
+    required String content,
+    String category = 'general',
+  }) async {
+    if (!_config.isConfigured) return false;
+    try {
+      final saved = await repository.saveUserMemory(
+        _config,
+        content: content,
+        category: category,
+      );
+      _userMemories = <UserMemory>[
+        saved,
+        ..._userMemories.where((m) => m.id != saved.id),
+      ];
+      return true;
+    } catch (e) {
+      _error = e.toString();
+      return false;
+    } finally {
+      notifyListeners();
+    }
+  }
+
+  Future<void> deleteUserMemory(int id) async {
+    if (!_config.isConfigured) return;
+    try {
+      await repository.deleteUserMemory(_config, id);
+      _userMemories = _userMemories.where((m) => m.id != id).toList();
+    } catch (e) {
+      _error = e.toString();
+    } finally {
+      notifyListeners();
+    }
+  }
+
+  Future<int?> consolidateMemories() async {
+    if (!_config.isConfigured) return null;
+    try {
+      final removed = await repository.consolidateMemories(_config);
+      _userMemories = await repository.fetchUserMemories(_config);
+      _memoryStatus = await repository
+          .fetchMemoryStatus(_config)
+          .catchError((_) => _memoryStatus);
+      return removed;
+    } catch (e) {
+      _error = e.toString();
+      return null;
+    } finally {
+      notifyListeners();
+    }
+  }
+
+  Future<int?> reindexMemories() async {
+    if (!_config.isConfigured) return null;
+    try {
+      final computed = await repository.reindexMemories(_config);
+      _memoryStatus = await repository
+          .fetchMemoryStatus(_config)
+          .catchError((_) => _memoryStatus);
+      return computed;
+    } catch (e) {
+      _error = e.toString();
+      return null;
+    } finally {
+      notifyListeners();
+    }
+  }
+
+  Future<bool> saveAgentProfile(AgentProfile profile) async {
+    if (!_config.isConfigured) return false;
+    try {
+      _agentProfile = await repository.saveAgentProfile(_config, profile);
+      return true;
+    } catch (e) {
+      _error = e.toString();
+      return false;
+    } finally {
+      notifyListeners();
+    }
+  }
+
+  Future<void> refreshCommunity({bool silent = false}) async {
+    if (!_config.isConfigured) return;
+    if (!silent) {
+      _loadingCommunity = true;
+      notifyListeners();
+    }
+    try {
+      final feed = await repository.fetchCommunityMessages(_config);
+      _communityMessages = feed.messages;
+      _communityCurrentUser = feed.currentUser;
+      _communityIsOwner = feed.isOwner;
+    } catch (e) {
+      if (!silent) _error = e.toString();
+    } finally {
+      if (!silent) {
+        _loadingCommunity = false;
+      }
+      notifyListeners();
+    }
+  }
+
+  Future<bool> postCommunityMessage(
+    String content, {
+    int? replyToId,
+  }) async {
+    if (!_config.isConfigured || _sendingCommunity) return false;
+    final trimmed = content.trim();
+    if (trimmed.isEmpty) return false;
+    _sendingCommunity = true;
+    notifyListeners();
+    try {
+      await repository.postCommunityMessage(
+        _config,
+        content: trimmed,
+        replyToId: replyToId,
+      );
+      final feed = await repository.fetchCommunityMessages(_config);
+      _communityMessages = feed.messages;
+      _communityCurrentUser = feed.currentUser;
+      _communityIsOwner = feed.isOwner;
+      return true;
+    } catch (e) {
+      _error = e.toString();
+      return false;
+    } finally {
+      _sendingCommunity = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> deleteCommunityMessage(int id) async {
+    if (!_config.isConfigured) return;
+    try {
+      await repository.deleteCommunityMessage(_config, id);
+      _communityMessages = _communityMessages.where((m) => m.id != id).toList();
+    } catch (e) {
+      _error = e.toString();
+    } finally {
+      notifyListeners();
+    }
+  }
+
   Future<void> updateServerConfig(ServerConfig nextConfig) async {
     _config = nextConfig;
     await repository.saveConfig(nextConfig);
@@ -263,6 +526,7 @@ class ChatViewModel extends ChangeNotifier {
         repository.fetchMentions(_config).catchError((_) => const MentionsBundle()),
         repository.fetchInbox(_config).catchError((_) => const InboxResponse()),
         repository.fetchSchedules(_config).catchError((_) => const <ScheduledTask>[]),
+        _ttsService.fetchStatus(_config).catchError((_) => const TtsStatus()),
       ]);
       _threads = results[0] as List<ChatThread>;
       final fetchedModels = results[1] as List<String>;
@@ -271,6 +535,10 @@ class ChatViewModel extends ChangeNotifier {
       _inboxItems = inboxResp.items;
       _unreadInboxCount = inboxResp.unreadCount;
       _schedules = results[4] as List<ScheduledTask>;
+      _ttsStatus = results[5] as TtsStatus;
+      if (_ttsVoice.isEmpty || !_ttsStatus.voices.contains(_ttsVoice)) {
+        _ttsVoice = _ttsStatus.voice;
+      }
 
       if (fetchedModels.isNotEmpty) {
         _models = fetchedModels;
@@ -882,6 +1150,9 @@ class ChatViewModel extends ChangeNotifier {
         }
       }
       _threads = await repository.fetchThreads(_config);
+      if (_readAloud && !reply.cancelled && reply.reply.trim().isNotEmpty) {
+        unawaited(speakMessage(reply.reply, messageKey: 'auto-$streamMsgId'));
+      }
       return true;
     } catch (e) {
       // Drop empty streaming placeholder on error and restore attachments

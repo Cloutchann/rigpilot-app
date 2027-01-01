@@ -6,10 +6,14 @@ import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import '../../../../data/models/chat_models.dart';
 import '../../../../data/services/app_update_service.dart';
 import '../../../core/theme.dart';
+import '../../community/views/community_drawer.dart';
+import '../../memory/views/memory_drawer.dart';
 import '../../proactive/views/proactive_drawer.dart';
 import '../../settings/views/server_setup_sheet.dart';
 import '../view_models/chat_view_model.dart';
 import 'composer_bar.dart';
+
+enum _EndDrawerKind { proactive, memory, community }
 
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key, required this.viewModel});
@@ -24,6 +28,94 @@ class _ChatScreenState extends State<ChatScreen> {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   final ScrollController _scrollCtrl = ScrollController();
   String _lastScrollSignature = '';
+  _EndDrawerKind _endDrawerKind = _EndDrawerKind.proactive;
+
+  void _openEndDrawer(_EndDrawerKind kind) {
+    setState(() => _endDrawerKind = kind);
+    switch (kind) {
+      case _EndDrawerKind.proactive:
+        widget.viewModel.refreshProactive(surfaceErrors: true);
+      case _EndDrawerKind.memory:
+        widget.viewModel.refreshMemoryPanel(surfaceErrors: true);
+      case _EndDrawerKind.community:
+        widget.viewModel.refreshCommunity(silent: false);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _scaffoldKey.currentState?.openEndDrawer();
+    });
+  }
+
+  Future<void> _openVoiceSheet() async {
+    final vm = widget.viewModel;
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => ListenableBuilder(
+        listenable: vm,
+        builder: (ctx, _) {
+          final currentVoice =
+              vm.ttsVoice.isNotEmpty ? vm.ttsVoice : vm.ttsStatus.voice;
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      const Icon(
+                        Icons.record_voice_over_outlined,
+                        color: RigPilotColors.accentGreen,
+                        size: 20,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'Voice (${vm.ttsStatus.engine})',
+                          style: const TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      Switch(
+                        value: vm.readAloud,
+                        onChanged: (_) => vm.toggleReadAloud(),
+                      ),
+                    ],
+                  ),
+                  const Divider(height: 16, color: RigPilotColors.border),
+                  Flexible(
+                    child: ListView(
+                      shrinkWrap: true,
+                      children: <Widget>[
+                        for (final v in vm.ttsStatus.voices)
+                          ListTile(
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            title: Text(v),
+                            trailing: v == currentVoice
+                                ? const Icon(
+                                    Icons.check_circle,
+                                    color: RigPilotColors.accentGreen,
+                                  )
+                                : null,
+                            onTap: () {
+                              vm.selectTtsVoice(v);
+                              Navigator.of(ctx).pop();
+                            },
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
 
   @override
   void initState() {
@@ -86,6 +178,16 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
             actions: <Widget>[
               IconButton(
+                tooltip: 'Auto Read Aloud (${vm.ttsStatus.engine})',
+                icon: Icon(
+                  vm.readAloud
+                      ? Icons.volume_up_outlined
+                      : Icons.volume_off_outlined,
+                  color: vm.readAloud ? RigPilotColors.accentGreen : null,
+                ),
+                onPressed: vm.toggleReadAloud,
+              ),
+              IconButton(
                 tooltip: 'Proactive Feed & Schedules',
                 icon: Badge(
                   isLabelVisible: vm.unreadInboxCount > 0,
@@ -100,10 +202,7 @@ class _ChatScreenState extends State<ChatScreen> {
                   ),
                   child: const Icon(Icons.notifications_outlined),
                 ),
-                onPressed: () {
-                  vm.refreshProactive(surfaceErrors: true);
-                  _scaffoldKey.currentState?.openEndDrawer();
-                },
+                onPressed: () => _openEndDrawer(_EndDrawerKind.proactive),
               ),
               IconButton(
                 tooltip: 'Server connection settings',
@@ -120,7 +219,11 @@ class _ChatScreenState extends State<ChatScreen> {
               ),
             ],
           ),
-          endDrawer: ProactiveDrawer(viewModel: vm),
+          endDrawer: switch (_endDrawerKind) {
+            _EndDrawerKind.proactive => ProactiveDrawer(viewModel: vm),
+            _EndDrawerKind.memory => MemoryDrawer(viewModel: vm),
+            _EndDrawerKind.community => CommunityDrawer(viewModel: vm),
+          },
           drawer: Drawer(
             child: SafeArea(
               child: Column(
@@ -184,6 +287,48 @@ class _ChatScreenState extends State<ChatScreen> {
                               );
                             },
                           ),
+                  ),
+                  const Divider(height: 1, color: RigPilotColors.border),
+                  ListTile(
+                    leading: const Icon(
+                      Icons.psychology_outlined,
+                      color: Color(0xFFA78BFA),
+                    ),
+                    title: const Text('Memory & Identity'),
+                    onTap: () {
+                      Navigator.of(context).pop();
+                      _openEndDrawer(_EndDrawerKind.memory);
+                    },
+                  ),
+                  ListTile(
+                    leading: const Icon(
+                      Icons.groups_outlined,
+                      color: RigPilotColors.accentGreen,
+                    ),
+                    title: const Text('Community Board'),
+                    onTap: () {
+                      Navigator.of(context).pop();
+                      _openEndDrawer(_EndDrawerKind.community);
+                    },
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.record_voice_over_outlined),
+                    title: Text(
+                      'Voice (${vm.ttsVoice.isNotEmpty ? vm.ttsVoice : vm.ttsStatus.voice} · ${vm.ttsStatus.engine})',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: Text(
+                      vm.readAloud ? 'Auto Read Aloud: ON' : 'Auto Read Aloud: OFF',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: RigPilotColors.textMuted,
+                      ),
+                    ),
+                    onTap: () {
+                      Navigator.of(context).pop();
+                      _openVoiceSheet();
+                    },
                   ),
                   const Divider(height: 1, color: RigPilotColors.border),
                   ListTile(
@@ -295,11 +440,19 @@ class _ChatScreenState extends State<ChatScreen> {
                               final msg = vm.messages[idx];
                               final isLastAssistant = msg.role == 'assistant' &&
                                   idx == vm.messages.length - 1;
+                              final msgKey = msg.id ?? 'msg-$idx';
+                              final isSpeakingThis = vm.speaking &&
+                                  vm.speakingMessageKey == msgKey;
                               return _MessageBubble(
                                 message: msg,
                                 serverConfig: vm.config,
                                 isLastAssistant: isLastAssistant,
                                 sending: vm.sending,
+                                isSpeaking: isSpeakingThis,
+                                onSpeak: () => vm.speakMessage(
+                                  msg.content,
+                                  messageKey: msgKey,
+                                ),
                                 onQuickReply: (text) => vm.send(text),
                                 onApprove: () => vm.send('Approve'),
                                 onReject: () => vm.send('Reject'),
@@ -1086,6 +1239,8 @@ class _MessageBubble extends StatelessWidget {
     required this.serverConfig,
     required this.isLastAssistant,
     required this.sending,
+    required this.isSpeaking,
+    required this.onSpeak,
     required this.onQuickReply,
     required this.onApprove,
     required this.onReject,
@@ -1095,6 +1250,8 @@ class _MessageBubble extends StatelessWidget {
   final ServerConfig serverConfig;
   final bool isLastAssistant;
   final bool sending;
+  final bool isSpeaking;
+  final VoidCallback onSpeak;
   final ValueChanged<String> onQuickReply;
   final VoidCallback onApprove;
   final VoidCallback onReject;
@@ -1368,19 +1525,43 @@ class _MessageBubble extends StatelessWidget {
                   runSpacing: 6,
                   children: <Widget>[
                     if (message.content.isNotEmpty)
-                      TextButton.icon(
-                        style: TextButton.styleFrom(
-                          visualDensity: VisualDensity.compact,
-                          foregroundColor: RigPilotColors.textSecondary,
-                        ),
-                        onPressed: () {
-                          Clipboard.setData(ClipboardData(text: message.content));
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('Copied reply'), duration: Duration(seconds: 1)),
-                          );
-                        },
-                        icon: const Icon(Icons.copy, size: 14),
-                        label: const Text('Copy', style: TextStyle(fontSize: 12)),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          TextButton.icon(
+                            style: TextButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              foregroundColor: RigPilotColors.textSecondary,
+                            ),
+                            onPressed: () {
+                              Clipboard.setData(ClipboardData(text: message.content));
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(content: Text('Copied reply'), duration: Duration(seconds: 1)),
+                              );
+                            },
+                            icon: const Icon(Icons.copy, size: 14),
+                            label: const Text('Copy', style: TextStyle(fontSize: 12)),
+                          ),
+                          TextButton.icon(
+                            style: TextButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              foregroundColor: isSpeaking
+                                  ? RigPilotColors.accentGreen
+                                  : RigPilotColors.textSecondary,
+                            ),
+                            onPressed: onSpeak,
+                            icon: Icon(
+                              isSpeaking
+                                  ? Icons.stop_circle_outlined
+                                  : Icons.volume_up_outlined,
+                              size: 14,
+                            ),
+                            label: Text(
+                              isSpeaking ? 'Stop' : 'Speak',
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                          ),
+                        ],
                       ),
                     if (showTelemetry)
                       Tooltip(
